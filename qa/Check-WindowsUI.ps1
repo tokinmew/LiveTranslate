@@ -40,6 +40,9 @@ if ($LASTEXITCODE) { throw 'CheckReleaseHistory failed.' }
 Compile 'OverlayReadabilityChecks' (@('/target:exe','/main:LiveTranslate.OverlayReadabilityChecks',
                                       (Join-Path $PSScriptRoot 'overlays/OverlayReadabilityChecks.cs')) + $sources)
 Run-Check 'OverlayReadabilityChecks' $out
+Compile 'SourceViewportChecks' (@('/target:exe','/main:LiveTranslate.SourceViewportChecks',
+                                  (Join-Path $PSScriptRoot 'overlays/SourceViewportChecks.cs')) + $sources)
+Run-Check 'SourceViewportChecks' $out
 Compile 'VrCardControlsChecks' (@('/target:exe','/main:LiveTranslate.VrCardControlsChecks',
                                   (Join-Path $PSScriptRoot 'overlays/VrCardControlsChecks.cs')) + $sources)
 Run-Check 'VrCardControlsChecks' $out

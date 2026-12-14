@@ -187,6 +187,30 @@ class ScreenTests(unittest.TestCase):
             region = dict(left=0, top=0, width=140, height=70, full_display=False)
             self.assertEqual("口", self.engine.recognize_watched(region, "jpn", "", "ja", ()))
 
+    def test_explicit_korean_checks_false_english_suffix_against_complete_source_row(self):
+        from PIL import Image
+        from ocr_guard import Word
+        self.add_pack("kor")
+        raw = "다음 기차는 몇 시에 출발하나요?"
+        terms = [("다음", 5, 40), ("기차는", 55, 60), ("몇", 125, 20),
+                 ("시", 160, 40), ("에", 185, 20), ("출발하나요?", 220, 100)]
+        data = "\n".join(f"5\t1\t1\t1\t1\t1\t{x}\t10\t{width}\t20\t98\t{term}"
+                         for term, x, width in terms)
+        frame = Image.new("L", (400, 80), 255)
+        frame.info["desktop_map"] = (0, 0, 1, 1)
+        api = MagicMock()
+        api.__enter__.return_value = api
+        api.Recognize.return_value = True
+        api.GetUTF8Text.return_value = raw
+        api.GetTSVText.return_value = data
+        native = SimpleNamespace(PyTessBaseAPI=MagicMock(return_value=api))
+        with patch.object(self.engine, "_native_engine", return_value=native), \
+             patch.object(self.engine.english_guard, "detect", return_value=[Word("0.11", (185, 10, 205, 30))]), \
+             patch("scene_text.textured_rows", return_value=None), \
+             patch("screen_engine.plain_horizontal_rows", return_value=[]):
+            region = dict(left=0, top=0, width=400, height=80, full_display=False)
+            self.assertEqual(raw, self.engine.recognize_watched(region, "kor", "", "ko", (), _frame=frame))
+
     def test_manual_executable_remains_an_explicit_fallback(self):
         self.add_pack("jpn")
         tsv = "5\t1\t1\t1\t1\t1\t0\t0\t20\t10\t94\t日本語\n".encode("utf-8")

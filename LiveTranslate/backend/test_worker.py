@@ -228,6 +228,46 @@ class WorkerTests(unittest.TestCase):
                          (result["id"], result["session_id"], result["original"], result["text"]))
         self.assertEqual("stopped", [event for event in self.events if event["type"] == "capture_state"][-1]["state"])
 
+    def test_one_shot_carries_actual_capture_bounds_through_translation(self):
+        from screen_geometry import LocatedText
+        bounds = dict(left=-918, top=42, width=60, height=16)
+        observed = LocatedText("日本語の字幕")
+        observed.capture_info = dict(capture_bounds=bounds)
+        self.worker.dispatch({"command": "read_screen_once", "id": 102, "session_id": "placed",
+                              "source": "ja", "region": {"left": 0, "top": 0, "width": 100, "height": 100}})
+        with patch.object(self.worker.screen, "recognize", return_value=observed, create=True):
+            self.worker.execute(self.worker.jobs.get_nowait())
+            self.worker.screen_once_thread.join(timeout=2)
+        result = next(event for event in self.events if event["type"] == "screen_once")
+        self.assertEqual(bounds, result["capture_bounds"])
+        self.assertEqual(bounds, self.worker.translate_screen_text(observed, "ja")[1]["capture_bounds"])
+
+    def test_watch_reports_bounds_changes_even_when_same_text_and_scan_status(self):
+        from screen_geometry import LocatedText
+        done = threading.Event()
+        bounds = [dict(left=-918, top=42, width=60, height=16),
+                  dict(left=-918, top=92, width=60, height=16)]
+        frames = [LocatedText("日本語の字幕") for _ in bounds]
+        for frame, rectangle in zip(frames, bounds):
+            frame.capture_info = dict(capture_bounds=rectangle)
+        old_send = self.worker.send
+        def send(event):
+            old_send(event)
+            if event.get("sampled") and sum(value.get("sampled", False) for value in self.events) == 2:
+                self.worker.dispatch({"command": "stop_screen"})
+                done.set()
+        self.worker.send = send
+        with patch.object(self.worker.screen, "recognize", side_effect=frames, create=True):
+            self.worker.dispatch({"command": "start_screen", "session_id": "geometry", "source": "ja",
+                                  "region": {"left": 0, "top": 0, "width": 100, "height": 100}})
+            self.worker.execute(self.worker.jobs.get_nowait())
+            self.assertTrue(done.wait(2))
+        results = [event for event in self.events if event["type"] == "screen"]
+        self.assertEqual(bounds, [event["capture_bounds"] for event in results])
+        self.assertEqual([False, True], [event["layout_only"] for event in results])
+        sampled = [event for event in self.events if event.get("sampled")]
+        self.assertEqual(bounds, [event["capture_bounds"] for event in sampled])
+
     def test_cancelled_one_shot_cannot_publish_or_translate_stale_image(self):
         entered, release = threading.Event(), threading.Event()
         def recognize(*args):

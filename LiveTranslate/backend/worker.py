@@ -569,12 +569,24 @@ class Worker:
         original = self._recognize_screen(request)
         return self.translate_screen_text(original, request.source, request)
 
+    @staticmethod
+    def _capture_metadata(original):
+        info = getattr(original, "capture_info", {})
+        bounds = info.get("capture_bounds") if isinstance(info, dict) else None
+        keys = ("left", "top", "width", "height")
+        if (isinstance(bounds, dict) and all(type(bounds.get(key)) is int for key in keys)
+                and bounds["width"] > 0 and bounds["height"] > 0):
+            return {"capture_bounds": {key: bounds[key] for key in keys}}
+        return {}
+
     def translate_screen_text(self, original, source, request=None):
         """Translate a recognized screen frame through the live caption filter."""
         placements = self._screen_layout(original, source, self._accepts_source_line)
         segments = tuple(dict.fromkeys(key for key, _ in placements))
-        return self._translate_segments(segments, source, request, placements=placements,
-                                        glyph_covers=getattr(original, "glyph_covers", None))
+        filtered, result = self._translate_segments(segments, source, request, placements=placements,
+                                                    glyph_covers=getattr(original, "glyph_covers", None))
+        result.update(self._capture_metadata(original))
+        return filtered, result
 
     def _check_translation_request(self, request):
         if request and not self._screen_current_request(request):
@@ -718,6 +730,7 @@ class Worker:
                 last = ()
                 last_placements = ()
                 last_covers = None
+                last_capture_metadata = None
                 last_held = set()
                 last_result = {}
                 displayed = False
@@ -727,13 +740,16 @@ class Worker:
                     scan_start = time.monotonic()
                     request.tracked_boxes = tuple(tracker.previous)
                     original = self._recognize_screen(request)
+                    capture_metadata = self._capture_metadata(original)
                     samples = getattr(original, "screen_samples", {})
                     placements, held = tracker.placements(self._screen_layout(original, request.source, self._accepts_source_line), samples)
                     segments = tuple(dict.fromkeys(key for key, _ in placements))
                     covers = getattr(original, "glyph_covers", None)
-                    if placements != last_placements or (placements and covers != last_covers) or held.keys() != last_held:
+                    if (placements != last_placements or (placements and covers != last_covers)
+                            or held.keys() != last_held or capture_metadata != last_capture_metadata):
                         filtered, result = self._translate_segments(segments, request.source, request, cache, placements,
                                                                     glyph_covers=covers)
+                        result.update(capture_metadata)
                         tracker.accept(placements, result, samples, held)
                         if result["text"]:
                             fresh_caption = caption_history.observe(segments, result["text"], time.monotonic())
@@ -749,6 +765,7 @@ class Worker:
                         last_covers = covers
                         last_result = result
                         last_held = set(held)
+                        last_capture_metadata = capture_metadata
                     else:
                         tracker.accept(placements, last_result, samples, held)
                         if displayed:
@@ -761,9 +778,11 @@ class Worker:
                     if not displayed and covered > 0:
                         scan_status = ("No confirmed foreign text. LiveTranslate covers " + str(round(covered)) +
                                        "% of this capture; minimize the dashboard or choose Application window.")
-                    if scan_status != last_scan_status:
-                        self._screen_event(request, {"type": "capture_state", "state": "active", "sampled": True, "message": scan_status})
-                        last_scan_status = scan_status
+                    scan_identity = (scan_status, capture_metadata)
+                    if scan_identity != last_scan_status:
+                        self._screen_event(request, {"type": "capture_state", "state": "active", "sampled": True,
+                                                     "message": scan_status, **capture_metadata})
+                        last_scan_status = scan_identity
                     elapsed = time.monotonic() - scan_start
                     # The requested interval is start-to-start. An expensive
                     # frame still gives the display/CPU a breather, and an Off

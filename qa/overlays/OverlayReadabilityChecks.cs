@@ -88,7 +88,11 @@ namespace LiveTranslate
                     starts.Add(FirstLine(screen));
                     if (delay == 0) break;
                 }
-                Verify(starts.Count > 2 && starts.Count < 101 && starts[starts.Count - 1] > 0 && starts.SequenceEqual(starts.OrderBy(v => v)), "Hands-free reading advances through the caption and stops on its last page");
+                Verify(starts.Count > 2 && starts.Count < 101 && starts[starts.Count - 1] > 0 && starts.SequenceEqual(starts.OrderBy(v => v)),
+                    "Hands-free reading advances through the caption and stops on its last page" +
+                    " (starts=" + String.Join(",", starts) + "; position=" + position.Text +
+                    "; manual=" + ((bool[])typeof(VrCaptionWindow).GetField("manualReading", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(window))[1] +
+                    "; mouse=" + Control.MouseButtons + ")");
                 string[] lastPosition = position.Text.Split(' ');
                 string[] shownRange = lastPosition[1].Split('–');
                 int finalShown = Int32.Parse(shownRange[shownRange.Length - 1]);
@@ -102,6 +106,23 @@ namespace LiveTranslate
                 state.Present("screen", paragraph + " Continue outside.", VrCaptionWindow.Clock.ElapsedMilliseconds);
                 window.RefreshCaptions();
                 Verify(FirstLine(screen) == 0 && position.Text.StartsWith("Lines 1"), "New text begins at the top after a long previous caption");
+                window.CaptionScrolled(1, MouseButtons.Left);
+                advance.Invoke(window, new object[] { 1, clock + 30000 });
+                Verify(FirstLine(screen) > 0,
+                    "A left click elsewhere does not pause automatic caption paging");
+                state.Present("screen", paragraph + " Continue outside. Scrollbar control.", VrCaptionWindow.Clock.ElapsedMilliseconds);
+                window.RefreshCaptions();
+                screen.Capture = true;
+                try
+                {
+                    Verify(screen.Capture, "The synthetic caption scrollbar owns its mouse capture");
+                    window.CaptionScrolled(1, MouseButtons.Left);
+                }
+                finally { screen.Capture = false; }
+                advance.Invoke(window, new object[] { 1, clock + 30000 });
+                Verify(FirstLine(screen) == 0, "Dragging this caption scrollbar hands reading position back to the user");
+                state.Present("screen", paragraph + " Continue outside. Text selection control.", VrCaptionWindow.Clock.ElapsedMilliseconds);
+                window.RefreshCaptions();
                 typeof(Control).GetMethod("OnMouseDown", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(screen,
                     new object[] { new MouseEventArgs(MouseButtons.Left, 1, 8, 8, 0) });
                 advance.Invoke(window, new object[] { 1, clock + 30000 });

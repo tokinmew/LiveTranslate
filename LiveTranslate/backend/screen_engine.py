@@ -589,7 +589,7 @@ class ScreenEngine:
             image, (raw, tsv) = label
             psm = 7
             observations = observe_english(self.english_guard, image, tsv)
-        if 'kor' in selected and len(selected) > 1 and observations:
+        if 'kor' in selected and observations:
             from ocr_guard import verify_hangul_suffixes
             observations = verify_hangul_suffixes(image,raw,tsv,observations,read)
         positions = []
@@ -801,13 +801,15 @@ class ScreenEngine:
 
     @staticmethod
     @contextmanager
-    def _sample_lease(handles, manual=False):
+    def _sample_lease(handles, manual=False, force_hide=False):
         exchange = ScreenEngine._sample_messages(handles)
         if exchange is None:
+            if force_hide:
+                raise ScreenCaptureUnavailable("Visible application capture needs the LiveTranslate dashboard to prepare a clean screen frame. Return to the dashboard and retry.")
             yield False
             return
         token = secrets.randbelow(0x7fffffff) + 1
-        begin = 0x8243 if manual else 0x8241
+        begin = (0x8245 if manual else 0x8244) if force_hide else (0x8243 if manual else 0x8241)
         end = 0x8242
         if not exchange(begin, token):
             exchange(end, token)  # A slow UI may have received Begin after the timeout.
@@ -835,7 +837,12 @@ class ScreenEngine:
             from window_capture import capture_application
             from PIL import ImageOps, Image
             try:
-                original, bounds = capture_application(rect)
+                # Visible pixels must be sampled while all of our windows are
+                # hidden, even when Windows display exclusion is available.
+                # Background application capture still uses only its own frame.
+                lease = ScreenEngine._sample_lease(exclude_windows, manual=manual, force_hide=True) if rect.get("visible") else nullcontext()
+                with lease:
+                    original, bounds = capture_application(rect)
             except (OSError, RuntimeError) as exc:
                 raise ScreenCaptureUnavailable(str(exc)) from exc
             # The client frame contains only the chosen app. Masking dashboard
@@ -847,7 +854,9 @@ class ScreenEngine:
             from screen_geometry import capture_map
             capture_map(image, bounds)
             image.info["glyph_source"] = (original, bounds["left"], bounds["top"])
-            image.info["capture_info"] = dict(source="application", width=original.width, height=original.height, masked_percent=0)
+            image.info["capture_info"] = dict(source="visible application" if rect.get("visible") else "application",
+                                              width=original.width, height=original.height,
+                                              masked_percent=0, capture_bounds=dict(bounds))
             return image
         import mss
         from mss.exception import ScreenShotError
@@ -882,7 +891,8 @@ class ScreenEngine:
         capture_map(image, rect)
         image.info["glyph_source"] = (original, rect["left"], rect["top"])
         image.info["capture_info"] = dict(source="display", width=original.width, height=original.height,
-                                           masked_percent=ScreenEngine._masked_percent(rect, bounds), manual=manual)
+                                           masked_percent=ScreenEngine._masked_percent(rect, bounds), manual=manual,
+                                           capture_bounds={key: rect[key] for key in ("left", "top", "width", "height")})
         return image
 
     def preview(self, region, exclude_windows=(), language=None, executable="", source="auto"):
@@ -909,5 +919,9 @@ class ScreenEngine:
                                ocr_language=language, selected_language=source)
             except (OSError, RuntimeError, ValueError) as exc:
                 details["recognition_error"] = str(exc)[:1000]
-        return dict(image=base64.b64encode(data.getvalue()).decode("ascii"), width=width, height=height,
-                    source="application" if "window" in rect else "display", diagnostics=details)
+        result = dict(image=base64.b64encode(data.getvalue()).decode("ascii"), width=width, height=height,
+                      source=("visible application" if rect.get("visible") else "application") if "window" in rect else "display",
+                      diagnostics=details)
+        if "capture_bounds" in details:
+            result["capture_bounds"] = dict(details["capture_bounds"])
+        return result

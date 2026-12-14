@@ -8,6 +8,14 @@
 
 ## Versioning
 
-- Major feature or interface updates start a new minor version at patch zero: for example, 0.7.0 follows the 0.6.x series.
-- Patches stay within their major update series and increment the final number: 0.7.1, 0.7.2, and so on. A patch for 0.6 remains 0.6.x.
+- Stay in 0.8.x while the working prototype is incomplete, including substantial unresolved changes. Increment only the final number for these builds.
+- Reserve 0.9.x for final revisions of an already working prototype toward the final product.
+- Reserve 1.0 exclusively for the full release: all original intended ideas must be implemented and working with minimal bugs. No exceptions. Do not use 1.0 for a preview, partial prototype, or milestone with unfinished intended features.
 - Preserve historical migration identifiers and runtime-format markers; those numbers are not the current application release version.
+
+## Current testing workflow (2026-12-14)
+
+- Tokin has stopped computer use. Do not control desktop apps or browser windows. Continue source work, compilation and file-based automated checks without manipulating his open applications.
+- End each work update with a short, concrete manual test list for Tokin, linking a longer test card when needed. Keep developer checks separate from actual PC/headset passes.
+- Leave audio testing on hold. Avoid Task Manager, Windows settings, protected folders and operating-system configuration changes.
+- Tokin explicitly authorized publishing 0.8.2 publicly for in-app updating on 2026-12-14. Commit, push, tag and sign that release through the existing verified updater. Keep manual PC/headset checks marked pending. Do not control or upgrade the installed app; Tokin will install through the updater.

@@ -1,5 +1,11 @@
 # LiveTranslate release owner guide
 
+## Mandatory release gates (updated 2026-12-14)
+
+Keep unfinished prototype development in **0.8.x**, even for substantial changes. Use **0.9.x** only for final revisions of an already working prototype toward the finished product. **1.0 is the full release only:** all original intended ideas must be implemented and working with minimal bugs. No exceptions; passing synthetic tests or finishing one feature does not satisfy that gate.
+
+Maintain separate developer and human test results in the test handoff. Tokin owns PC/single-monitor and multi-monitor checks; A51 owns actual Quest 3S/Virtual Desktop/SteamVR checks. Unscheduled changes create explicit retests for affected features without erasing earlier failures or marking pending field checks passed. Reconcile the original intended feature inventory and outstanding defects before considering 1.0.
+
 The **feed** directory holds the signed Windows update. **LiveTranslate-source.bundle** contains the editable source and preserved release tags. The public key embedded in LiveTranslate verifies the release manifest. The manifest identifies the package by version, size, and SHA-256. The publisher compares every packaged source file against its release tag before publication.
 
 Use **FIELD-TEST.md** to record desktop results on Tokin's PC and physical PC VR results with A51's headset. A51 owns headset validation. Desktop work can proceed independently.

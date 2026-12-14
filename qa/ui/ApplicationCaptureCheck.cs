@@ -48,6 +48,62 @@ internal static class ApplicationCaptureCheck
     static void Pending(MainForm app, int id)
     { Field<Dictionary<int, PendingRequest>>(app, "pending")[id] = new PendingRequest("preview_screen", "", ""); Put(app, "capturePreviewRequest", id); }
 
+    static int QueuedSourceCount(ScreenCaptionLayer layer)
+    {
+        return ((System.Collections.ICollection)typeof(ScreenCaptionLayer).GetField("current", Instance).GetValue(layer)).Count;
+    }
+
+    static void ResultDuringSampleLease(MainForm app, Form source, ApplicationCaptureTarget target)
+    {
+        Rectangle bounds = ApplicationCapture.Bounds(target);
+        var layer = Field<ScreenCaptionLayer>(app, "screenCaptions");
+        var ticket = new Dictionary<string, object> { { "capture_bounds", new Dictionary<string, object> {
+            { "left", bounds.Left }, { "top", bounds.Top }, { "width", bounds.Width }, { "height", bounds.Height } } } };
+        using (var cover = new Form { Text = "Synthetic restored dashboard", StartPosition = FormStartPosition.Manual,
+            FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
+            Bounds = new Rectangle(bounds.Left + 20, bounds.Top + 20, 200, 100) })
+        {
+            cover.Show();
+            cover.Opacity = 0;
+            var saved = Field<List<KeyValuePair<Form, double>>>(app, "manualSampleWindows");
+            saved.Add(new KeyValuePair<Form, double>(cover, 1));
+            Put(app, "sampleToken", 8123);
+            layer.BeginCapturePause(true);
+            try
+            {
+                Check((bool)Call(app, "CurrentCaptureGeometry", ticket),
+                    "A matching frame keeps geometry validation during a concurrent sample lease");
+                Check((bool)Call(app, "ApplicationOverlayReady"),
+                    "A fresh result can queue in the hidden source layer during a sample lease");
+                layer.Present(new[] { new Dictionary<string, object> { { "text", "Fresh sign" },
+                    { "left", bounds.Left + 30 }, { "top", bounds.Top + 30 }, { "width", 150 }, { "height", 30 } } },
+                    "Fresh sign", bounds, false, true);
+                Check(QueuedSourceCount(layer) == 1 && layer.VisibleBounds.Length == 0,
+                    "A result arriving midlease is retained without showing a source HWND");
+                Call(app, "CheckApplicationGeometry", null, EventArgs.Empty);
+                Check(QueuedSourceCount(layer) == 1,
+                    "The geometry timer does not discard a result queued under a capture lease");
+                source.Left -= 3;
+                Check(!(bool)Call(app, "CurrentCaptureGeometry", ticket),
+                    "A sample lease cannot bypass rejection of a stale physical geometry ticket");
+                source.Left += 3;
+                Call(app, "ReleaseScreenSample");
+                Check(Field<int>(app, "sampleToken") == 0 && saved.Count == 0 && cover.Opacity == 1,
+                    "Ending a sample restores app opacity and retires the lease before label restoration");
+                Check(QueuedSourceCount(layer) == 0 && layer.VisibleBounds.Length == 0,
+                    "A restored window covering the source clears queued labels before source HWNDs resume");
+            }
+            finally
+            {
+                Call(app, "ReleaseScreenSample");
+                layer.EndCapturePause();
+                layer.Clear();
+                cover.Opacity = 1;
+            }
+        }
+        Call(app, "SelectApplication", target);
+    }
+
     static void SeedAudioDiagnostic(MainForm app)
     {
         Put(app, "audioWanted", true); Put(app, "audioSession", "retired-audio");
@@ -101,6 +157,7 @@ internal static class ApplicationCaptureCheck
                                             Location = new Point(SystemInformation.VirtualScreen.Right + 500, 20) })
             {
                 Isolate(app); Put(app, "screenArmed", false);
+                source.ShowInTaskbar = false; source.Show();
                 IntPtr owner = app.Handle, native = source.Handle;
                 ApplicationCaptureTarget a = new ApplicationCaptureTarget(native, (uint)Process.GetCurrentProcess().Id, "Synthetic source A");
                 ApplicationCaptureTarget b = new ApplicationCaptureTarget(native, (uint)Process.GetCurrentProcess().Id, "Synthetic source B");
@@ -113,6 +170,28 @@ internal static class ApplicationCaptureCheck
                 var region = (Dictionary<string, object>)parameters["region"];
                 Check(region.Count == 2 && (long)region["window"] == native.ToInt64() && (long)region["process"] == Process.GetCurrentProcess().Id,
                       "Window capture sends only the chosen handle and its matching process identity");
+                ApplicationCaptureTarget visible = new ApplicationCaptureTarget(native, (uint)Process.GetCurrentProcess().Id, "Visible synthetic source", true);
+                Call(app, "SelectApplication", visible);
+                parameters = (Dictionary<string, object>)Call(app, "ScreenArguments", "visible-fixture");
+                region = (Dictionary<string, object>)parameters["region"];
+                Check(region.Count == 3 && (bool)region["visible"], "Visible application capture requires an explicit mode in the request");
+                var ticket = new Dictionary<string, object> { { "capture_bounds", new Dictionary<string, object> {
+                    { "left", bounds.Left }, { "top", bounds.Top }, { "width", bounds.Width }, { "height", bounds.Height } } } };
+                Check((bool)Call(app, "CurrentCaptureGeometry", ticket), "A frame at the selected window's current physical bounds is accepted");
+                ResultDuringSampleLease(app, source, visible);
+                source.Left -= 130;
+                Check(!(bool)Call(app, "CurrentCaptureGeometry", ticket), "A frame captured before a window move cannot paint stale translations");
+                Check(Field<Rectangle>(app, "observedApplicationBounds") == ApplicationCapture.Bounds(visible),
+                    "Receiving a frame synchronizes the geometry timer before any fresh overlay is presented");
+                Check(!(bool)Call(app, "CurrentCaptureGeometry", new Dictionary<string, object>()), "Visible capture rejects frames without a geometry ticket");
+                Pending(app, 107);
+                Call(app, "HandleMessage", Frame(107));
+                Check(Field<Form>(app, "capturePreview") == null && Field<int>(app, "capturePreviewRequest") == 0,
+                    "A moved visible application's stale preview never opens");
+                source.Hide();
+                Check(ApplicationCapture.Bounds(visible).IsEmpty, "A hidden selected application has no usable overlay viewport");
+                source.Show();
+                Call(app, "SelectApplication", a);
                 Check(ApplicationCapture.Bounds(new ApplicationCaptureTarget(native, (uint)Process.GetCurrentProcess().Id + 1, "wrong")).IsEmpty,
                       "A reused window handle cannot silently capture another process");
                 Pending(app, 101);
@@ -162,12 +241,36 @@ internal static class ApplicationCaptureCheck
                       "Unchanged automatic retry errors keep status visible without spamming the transcript");
                 Put(app, "screenWanted", true); Put(app, "screenSession", "sample-clears-error");
                 Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "capture_state" }, { "channel", "screen" },
+                    { "session_id", "sample-clears-error" }, { "state", "active" }, { "message", "Watching for Japanese text." } });
+                Check(Field<Label>(app, "status").Text == covered,
+                      "Starting a retry without sampled pixels does not falsely clear the capture error footer");
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "capture_state" }, { "channel", "screen" },
                     { "session_id", "sample-clears-error" }, { "state", "active" }, { "sampled", true }, { "message", "Scanning." } });
+                Check(Field<Label>(app, "status").Text == "Scanning.",
+                      "A successful sample replaces its own stale capture error footer");
                 Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "capture_state" }, { "channel", "screen" },
                     { "session_id", "sample-clears-error" }, { "state", "error" }, { "retryable", true }, { "message", covered } });
                 string afterRecovery = Field<RichTextBox>(app, "output").Text;
                 Check(afterRecovery.LastIndexOf(covered, StringComparison.Ordinal) > afterRetry.LastIndexOf(covered, StringComparison.Ordinal),
                       "An actual successful sample resets the error episode for a later genuine failure");
+
+                Put(app, "screenWanted", true);
+                Call(app, "SetStatus", "Transcript exported.");
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "capture_state" }, { "channel", "screen" },
+                    { "session_id", "sample-clears-error" }, { "state", "active" }, { "sampled", true }, { "message", "Scanning." } });
+                Check(Field<Label>(app, "status").Text == "Transcript exported.",
+                      "Capture recovery preserves a newer unrelated user status");
+                Call(app, "ReportCaptureError", "screen", covered);
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "screen" }, { "channel", "screen" },
+                    { "session_id", "sample-clears-error" }, { "language", "ja" }, { "text", "Signs." }, { "original", "標識" } });
+                Check(Field<Label>(app, "status").Text == "Screen capture resumed.",
+                      "A real caption delivered before the scan-status event also retires its stale error footer");
+                Call(app, "ReportCaptureError", "screen", covered);
+                Put(app, "screenSession", "newer-session");
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "capture_state" }, { "channel", "screen" },
+                    { "session_id", "sample-clears-error" }, { "state", "active" }, { "sampled", true }, { "message", "Old scan." } });
+                Check(Field<Label>(app, "status").Text == covered,
+                      "A stale session cannot claim that the current capture error recovered");
 
                 Pending(app, 105); SeedAudioDiagnostic(app);
                 Process exited = new Process();

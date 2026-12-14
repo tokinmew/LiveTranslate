@@ -36,7 +36,7 @@ namespace LiveTranslate
         private readonly List<string> lines = new List<string>();
         private readonly Func<Rectangle, Rectangle> getWorkArea;
         private readonly bool sourceWindow;
-        private bool exclusionWorks, bottomAligned, capturePaused, usePaintFallback;
+        private bool exclusionWorks, bottomAligned, capturePaused, captureForceHide, usePaintFallback;
         private Bitmap cover;
         private string encodedCover;
         private Color panel;
@@ -44,7 +44,7 @@ namespace LiveTranslate
         internal Func<Rectangle[]> SourceBounds { get; set; }
         private Font face;
         private string caption = "";
-        private Rectangle target, workArea, sourceBounds;
+        private Rectangle target, workArea, sourceBounds, sourceViewport;
         private int dpi, lineHeight, horizontalPadding, verticalPadding, firstLine, maxWindowHeight;
         private long pageEnds, nextDisplayCheck;
 
@@ -85,10 +85,11 @@ namespace LiveTranslate
         internal Rectangle SourceTarget { get { return target; } }
         internal string CaptionText { get { return caption; } }
 
-        internal bool SetCapturePaused(bool value)
+        internal bool SetCapturePaused(bool value, bool forceHide = false)
         {
             capturePaused = value;
-            if (!sourceWindow || !IsHandleCreated || exclusionWorks) return false;
+            captureForceHide = value && (captureForceHide || forceHide);
+            if (!sourceWindow || !IsHandleCreated || (value && exclusionWorks && !captureForceHide)) return false;
             bool wasShowing = Showing;
             if (value && wasShowing) SetCaptionVisible(false);
             else if (!value && !wasShowing && caption.Length != 0 && !sourceBounds.IsEmpty)
@@ -344,13 +345,16 @@ namespace LiveTranslate
             long priorDeadline = pageEnds;
             dpi = dots;
             workArea = display;
-            sourceBounds = Rectangle.Intersect(target, display);
+            sourceBounds = VisibleSource(target, display);
             if (sourceBounds.Width < 1 || sourceBounds.Height < 1) { ClearCaption(); return; }
-            horizontalPadding = Math.Min(Scale(2, dpi), sourceBounds.Width / 24);
-            verticalPadding = Math.Min(Scale(1, dpi), sourceBounds.Height / 30);
-            int width = Math.Max(1, sourceBounds.Width - 2 * horizontalPadding);
-            int height = Math.Max(1, sourceBounds.Height - 2 * verticalPadding);
-            maxWindowHeight = sourceBounds.Height;
+            // Reflow against the measured source, not a partially visible
+            // fragment. Painting crops the same source layout and repair mask
+            // together when the sign reaches a viewport/display edge.
+            horizontalPadding = Math.Min(Scale(2, dpi), target.Width / 24);
+            verticalPadding = Math.Min(Scale(1, dpi), target.Height / 30);
+            int width = Math.Max(1, target.Width - 2 * horizontalPadding);
+            int height = Math.Max(1, target.Height - 2 * verticalPadding);
+            maxWindowHeight = target.Height;
             // Large labels can fit their entire English translation. In a tight
             // subtitle box preserve a readable size and page within the same pixels.
             int high = Math.Min(Scale(44, dpi), height);
@@ -466,13 +470,24 @@ namespace LiveTranslate
             if (repeated && Showing && firstLine + PageLines == lines.Count) RenewPageTime();
         }
 
-        internal void PresentSource(string text, Rectangle location, string encoded, Color background = default(Color))
+        private Rectangle VisibleSource(Rectangle location, Rectangle display)
+        {
+            Rectangle visible = Rectangle.Intersect(location, display);
+            return sourceViewport.IsEmpty ? visible : Rectangle.Intersect(visible, sourceViewport);
+        }
+
+        internal void PresentSource(string text, Rectangle location, string encoded, Color background = default(Color),
+            Rectangle viewport = default(Rectangle))
         {
             if (IsDisposed || Disposing) return;
             string normalized = Normalize(text);
             if (normalized.Length == 0) { ClearCaption(); return; }
             Rectangle area = getWorkArea(location);
             int newDpi = MonitorDpi(area);
+            bool viewportChanged = sourceViewport != viewport;
+            sourceViewport = viewport;
+            Rectangle visible = VisibleSource(location, area);
+            if (visible.Width < 1 || visible.Height < 1) { ClearCaption(); return; }
             bool newMask = target.Size != location.Size || encodedCover != encoded;
             bool appearanceChanged = newMask || panel != background;
             panel = background;
@@ -483,15 +498,14 @@ namespace LiveTranslate
                 encodedCover = encoded;
             }
             bool newText = caption != normalized;
-            Rectangle visible = Rectangle.Intersect(location, area);
-            if (newText || visible.Size != sourceBounds.Size || dpi != newDpi)
+            if (newText || target.Size != location.Size || visible.Size != sourceBounds.Size || dpi != newDpi)
             {
                 if (newText) { firstLine = 0; pageEnds = 0; }
                 caption = normalized;
                 target = location;
                 LayoutCaption(area, newDpi);
             }
-            else if (appearanceChanged || target != location || area != workArea)
+            else if (appearanceChanged || viewportChanged || target != location || area != workArea)
             {
                 target = location;
                 workArea = area;
@@ -499,7 +513,7 @@ namespace LiveTranslate
                 if (!sourceBounds.IsEmpty) DrawPage(sourceBounds);
             }
             if (caption.Length == 0) return;
-            if ((!capturePaused || exclusionWorks) && !Showing) SetCaptionVisible(true);
+            if ((!capturePaused || (exclusionWorks && !captureForceHide)) && !Showing) SetCaptionVisible(true);
             if (Showing) timer.Start();
         }
 
@@ -510,6 +524,7 @@ namespace LiveTranslate
             if (Showing) SetCaptionVisible(false);
             caption = "";
             sourceBounds = Rectangle.Empty;
+            sourceViewport = Rectangle.Empty;
             if (cover != null) { cover.Dispose(); cover = null; }
             encodedCover = null;
             panel = Color.Empty;
@@ -551,7 +566,8 @@ namespace LiveTranslate
             base.OnPaint(e);
             CaptionSurface.Paint(e.Graphics, ClientSize, sourceWindow, face, lines, firstLine,
                 PageLines, lineHeight, horizontalPadding, verticalPadding, dpi, SystemInformation.HighContrast,
-                null, Point.Empty, panel, true);
+                null, Point.Empty, panel, true, sourceWindow ? target.Size : Size.Empty,
+                sourceWindow ? new Point(target.X - sourceBounds.X, target.Y - sourceBounds.Y) : Point.Empty);
         }
 
         protected override void Dispose(bool disposing)

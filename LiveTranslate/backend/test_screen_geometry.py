@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from ocr_guard import Word, combine_row_results, filter_words, verify_hangul_suffixes
-from screen_geometry import LocatedText, capture_map, line_regions, map_crop, physical_box, trim_oversized_word
+from screen_geometry import LocatedText, capture_map, line_regions, map_crop, physical_box, positioned_segments, trim_oversized_word
 from test_worker import FakeAudio, FakeScreen, FakeText
 from worker import Worker
 
@@ -16,6 +16,34 @@ def tsv(text, x, y, w=38, h=18):
 
 
 class MappingTests(unittest.TestCase):
+    def test_photographed_sign_thin_character_keeps_one_phrase_and_source_box(self):
+        # Measured accepted OCR spans from the supplied Kabukicho arch image.
+        # The thin horizontal stroke in 一 is not a small font or label gutter.
+        source = "歌舞伎町一番街"
+        spans = [(0, 2, (332, 457, 444, 498)), (2, 4, (465, 452, 526, 505)),
+                 (4, 5, (523, 474, 549, 482)), (5, 6, (564, 459, 594, 500)),
+                 (6, 7, (611, 459, 638, 498))]
+        self.assertEqual([(source, spans)], list(line_regions(source, spans)))
+        self.assertEqual([(("ja", source), (332, 452, 638, 505))],
+                         list(positioned_segments(source, spans, "ja")))
+
+    def test_thin_foreign_glyphs_do_not_hide_a_real_gap_between_signs(self):
+        source = "第一第二"
+        spans = [(0, 1, (10, 10, 45, 50)), (1, 2, (53, 29, 84, 35)),
+                 (2, 3, (180, 10, 215, 50)), (3, 4, (223, 19, 254, 42))]
+        self.assertEqual(["第一", "第二"], [s for s, _ in line_regions(source, spans)])
+
+    def test_two_thin_foreign_glyphs_keep_normal_spacing_but_not_a_full_gutter(self):
+        source = "一二一"
+        spans = [(0, 1, (10, 29, 42, 35)), (1, 2, (54, 20, 86, 42)),
+                 (2, 3, (150, 29, 182, 35))]
+        self.assertEqual(["一二", "一"], [s for s, _ in line_regions(source, spans)])
+
+    def test_a_small_multichar_label_is_not_scaled_up_to_its_large_neighbor(self):
+        source = "設定天気"
+        spans = [(0, 2, (10, 25, 60, 37)), (2, 4, (78, 10, 158, 50))]
+        self.assertEqual(["設定", "天気"], [s for s, _ in line_regions(source, spans)])
+
     def test_full_height_suffix_does_not_pin_a_subtitle_to_top_of_the_crop(self):
         from PIL import Image, ImageDraw
         frame=Image.new("L",(220,140),"white")

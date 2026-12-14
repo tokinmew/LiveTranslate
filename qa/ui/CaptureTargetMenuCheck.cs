@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using LiveTranslate;
@@ -18,6 +19,7 @@ internal static class CaptureTargetMenuCheck
     const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr device, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     static readonly List<Exception> failures = new List<Exception>();
     static ContextMenuStrip tracked;
     static int passed;
@@ -158,6 +160,13 @@ internal static class CaptureTargetMenuCheck
                 try
                 {
                     picker.Opacity = 0;
+                    var title = new StringBuilder(128);
+                    GetWindowText(picker.Handle, title, title.Capacity);
+                    Check(title.ToString() == "Select capture area · LiveTranslate" &&
+                        picker.AccessibilityObject.Name == "Select capture area" &&
+                        picker.AccessibilityObject.Description.Contains("Escape") &&
+                        picker.AccessibilityObject.Description.Contains("right-click"),
+                        "The area selector has a discoverable native title and accessible cancellation instructions");
                     if (accept)
                     {
                         SendMessage(picker.Handle, 0x201, new IntPtr(1), new IntPtr((40 << 16) | 30));
@@ -269,9 +278,10 @@ internal static class CaptureTargetMenuCheck
                 List<Screen> secondary = new List<Screen>();
                 foreach (Screen display in Screen.AllScreens) if (!display.Primary) secondary.Add(display);
                 menu = Open(form);
-                Check(menu.Items.Count == secondary.Count + 5, "The menu reflects connected displays plus application selection and capture preview");
+                Check(menu.Items.Count == secondary.Count + 6, "The menu reflects connected displays plus both application modes and capture preview");
                 Check(menu.Items[secondary.Count + 1].Text == "Application window (single monitor)" &&
-                    menu.Items[secondary.Count + 2].Text == "Preview captured view…", "Single-monitor application capture and honest source preview are available");
+                    menu.Items[secondary.Count + 2].Text == "Visible application (browsers)" &&
+                    menu.Items[secondary.Count + 3].Text == "Preview captured view…", "Both explicit application capture modes and honest source preview are available");
                 menu.Close(); Pump();
                 foreach (Screen display in secondary)
                 {

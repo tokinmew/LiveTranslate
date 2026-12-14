@@ -8,6 +8,73 @@ from screen_engine import ScreenCaptureUnavailable, ScreenEngine
 
 
 class ScreenSampleTests(unittest.TestCase):
+    def test_visible_application_hides_own_windows_and_preserves_physical_geometry(self):
+        from PIL import Image
+        from screen_geometry import physical_box
+        pixels = Image.new("RGB", (60, 16), (20, 27, 37))
+        target = dict(window=20, process=30, visible=True)
+        bounds = dict(left=-918, top=42, width=60, height=16)
+        calls = []
+        def exchange(message, token):
+            calls.append(message)
+            return True
+        def sample(region):
+            self.assertEqual(target, region)
+            self.assertEqual(0x8244 if len(calls) == 1 else 0x8245, calls[-1])
+            return pixels, bounds
+        with patch.object(ScreenEngine, "_sample_messages", return_value=exchange), \
+             patch("window_capture.capture_application", side_effect=sample):
+            frame = ScreenEngine._capture(target, [10])
+            self.assertEqual(bounds, frame.info["capture_info"]["capture_bounds"])
+            self.assertEqual("visible application", frame.info["capture_info"]["source"])
+            self.assertEqual((-918, 42, -858, 58), physical_box(frame, (0, 0, *frame.size)))
+            with ScreenEngine.manual_capture():
+                ScreenEngine._capture(target, [10])
+        self.assertEqual([0x8244, 0x8242, 0x8245, 0x8242], calls)
+
+    def test_visible_application_without_coordinator_never_samples(self):
+        with patch.object(ScreenEngine, "_sample_messages", return_value=None), \
+             patch("window_capture.capture_application") as capture:
+            with self.assertRaisesRegex(ScreenCaptureUnavailable, "dashboard"):
+                ScreenEngine._capture(dict(window=20, process=30, visible=True), [10])
+        capture.assert_not_called()
+
+    def test_expired_visible_lease_discards_application_frame(self):
+        from PIL import Image
+        exchange = MagicMock(side_effect=[True, False])
+        with patch.object(ScreenEngine, "_sample_messages", return_value=exchange), \
+             patch("window_capture.capture_application", return_value=(Image.new("RGB", (60, 16)),
+                   dict(left=5, top=7, width=60, height=16))):
+            with self.assertRaisesRegex(ScreenCaptureUnavailable, "display changed"):
+                ScreenEngine._capture(dict(window=20, process=30, visible=True), [10])
+
+    def test_background_application_does_not_hide_dashboard_or_fall_back(self):
+        from PIL import Image
+        bounds = dict(left=-918, top=42, width=60, height=16)
+        with patch.object(ScreenEngine, "_sample_messages", side_effect=AssertionError("No visible sampling")), \
+             patch("window_capture.capture_application", return_value=(Image.new("RGB", (60, 16)), bounds)):
+            frame = ScreenEngine._capture(dict(window=20, process=30), [10])
+        self.assertEqual(bounds, frame.info["capture_info"]["capture_bounds"])
+        self.assertEqual("application", frame.info["capture_info"]["source"])
+
+    def test_preview_reports_actual_bounds_without_resampling(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        original = Image.new("RGB", (60, 16), (20, 27, 37))
+        frame = original.resize((120, 32))
+        bounds = dict(left=-918, top=42, width=60, height=16)
+        frame.info.update(glyph_source=(original, -918, 42), capture_info=dict(capture_bounds=bounds))
+        with tempfile.TemporaryDirectory() as directory:
+            engine = ScreenEngine(Path(directory))
+            with patch.object(engine, "_capture", return_value=frame) as capture:
+                result = engine.preview(dict(window=20, process=30, visible=True), [10])
+        capture.assert_called_once()
+        self.assertEqual(bounds, result["capture_bounds"])
+        self.assertEqual("visible application", result["source"])
+        self.assertEqual(bounds, result["diagnostics"]["capture_bounds"])
+        self.assertEqual((60, 16), (result["width"], result["height"]))
+
     def test_manual_mode_uses_a_separate_bounded_lease_and_restores_intent(self):
         calls = []
         def exchange(message, token):
@@ -126,6 +193,7 @@ class ScreenSampleTests(unittest.TestCase):
                 self.assertEqual((-918, 42), (x, y))
                 self.assertEqual((120, 32), frame.size)
                 self.assertEqual((60, 16), original.size)
+                self.assertEqual(capture_box, frame.info["capture_info"]["capture_bounds"])
                 self.assertEqual(underlying, original.getpixel(sample_point))
                 self.assertEqual((255, 255, 255), original.getpixel((1, 1)))
                 self.assertFalse(paused)

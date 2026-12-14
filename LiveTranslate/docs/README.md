@@ -1,4 +1,10 @@
-# LiveTranslate 0.8.1 for Windows 11 x64
+# LiveTranslate 0.8.2 for Windows 11 x64
+
+This candidate adds **Capture area → Visible application (browsers)** for browsers that cannot provide a background frame. Keep the selected window fully visible and uncovered. **Read once** and **Preview** briefly clear overlapping LiveTranslate windows; continuous watching requires minimizing the dashboard if it covers the source. It samples only that application's client area, checks window identity and visibility, and never silently changes to a desktop capture. Moving or resizing the selected application clears old overlays and rejects late results from its previous position.
+
+For the Tokyo arch prototype, select **Japanese** and **Draw area** tightly around the main horizontal sign, then use **Read once**. The supplied sign is confirmed as 歌舞伎町一番街, translated as “Kabuki-cho Main Street.” Full-street automatic recognition, tiny vertical signs, perspective alignment and Auto language selection remain incomplete. Current source overlays follow confirmed rectangular text bounds, without guessed rotation. This public patch remains prototype development; real browser, monitor and headset checks are still required.
+
+Unfinished prototype work stays in **0.8.x**, including substantial fixes. **0.9.x** is reserved for final revisions of an already working prototype. **1.0** is the full release only: all original intended ideas implemented and working with minimal bugs, with no exceptions.
 
 The 0.8.1 patch fixes a reproduced covered-area capture failure and a selected-language recognition safeguard bypass. **Read once** and **Preview** briefly clear overlapping LiveTranslate windows so the text behind them can be sampled, then restore their appearance and focus. Continuous watching reports an obstructed target instead of silently scanning a blanked area; minimize the dashboard or choose an application target. Put test text in the browser or target application, rather than LiveTranslate's own input field, which is excluded to prevent feedback.
 
@@ -28,7 +34,7 @@ Use the sidebar to move between **Live session**, **Session history**, **Audio s
 
 **Open captions** offers either desktop captions or native SteamVR captions. The desktop window keeps original text, translation, pinning, pause, and dashboard controls. Native VR captions display the real incoming caption state independently of that window.
 
-Open **Settings → Updates** for public GitHub updates. Major interface or feature releases start at 0.x.0; fixes for 0.8 use 0.8.1, 0.8.2, and so on.
+Open **Settings → Updates** for public GitHub updates. Prototype development remains in 0.8.x until the working prototype is established; 0.9.x is reserved for its final revisions and 1.0 for the complete release.
 
 Open **LiveTranslate** from the Windows Start menu or double-click **LiveTranslate.exe** in the application folder. The installed folder groups maintenance commands in **scripts**, model and dependency configuration in **config**, and guides and notices in **docs**. Models, runtime files and language packs continue to use their own folders.
 

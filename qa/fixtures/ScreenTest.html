@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LiveTranslate screen-reading test</title>
+<style>
+body{margin:0;background:#eff1f5;color:#162033;font:18px system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:32px}h1{font-size:25px;margin:0 0 10px}
+p{line-height:1.5}button{padding:12px 16px;margin:5px;background:#fff;border:1px solid #748094;border-radius:8px;font:inherit;color:inherit}
+button:focus-visible{outline:3px solid #247b77}#panel{margin-top:35px;background:#fff;border-radius:12px;min-height:250px;padding:45px 20px;display:flex;align-items:center;justify-content:center;box-sizing:border-box}
+#sample{font:56px 'Yu Gothic','Meiryo',sans-serif;text-align:center;line-height:1.6;overflow-wrap:anywhere}small{display:block;margin-top:24px}
+</style>
+<main><h1>LiveTranslate screen-reading test</h1>
+<p>This is authored test text. Select Japanese in LiveTranslate. Keep this browser visible and minimize the LiveTranslate dashboard while watching. No network or audio is used by this page.</p>
+<div aria-label="Choose test text"><button onclick="show('歌舞伎町一番街','ja')">Japanese sign</button><button onclick="show('こんにちは。今日はいい天気です。','ja')">Japanese greeting</button><button onclick="show('Hello. The weather is nice today.','en')">English only</button><button onclick="show('','en')">Clear text</button></div>
+<section id="panel" aria-label="Screen recognition sample"><div id="sample" lang="ja">歌舞伎町一番街</div></section>
+<small>Expected sign meaning: Kabukicho main street / first street. English-only text should not create a new foreign-language caption. Clear text should clear an active source overlay; transcript history may remain.</small>
+</main>
+<script>function show(text,lang){const sample=document.getElementById('sample');sample.textContent=text;sample.lang=lang;}</script>
+</html>

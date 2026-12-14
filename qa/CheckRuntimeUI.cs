@@ -81,6 +81,10 @@ internal static class CheckRuntimeUI
             Put(form,"onceSession","one");
             Message(form,"type","screen_once","session_id","one","language","ja","text","Signs.","original","標識");
             Check(history.Count==2 && (string)Call(vr,"Read",1,0L)=="Signs.","A completed one-shot publishes exactly one screen caption");
+            Check((string)Get(history[1],"Label")=="SCREEN (Read once) / Japanese" &&
+                ((RichTextBox)Get(form,"output")).Text.Contains("SCREEN (Read once) / Japanese") &&
+                (string)Call(vr,"SourceLabel",1,0L)=="SCREEN / Japanese",
+                "A manual read records its provenance without changing the live screen source label");
             Call(form,"SelectProfile","ko");
             Check(Call(vr,"Read",1,0L)==null,"Changing source clears the previous one-shot overlay when watching is paused");
             Message(form,"type","screen_once","session_id","one","language","ja","text","Signs.","original","標識");
@@ -104,6 +108,17 @@ internal static class CheckRuntimeUI
             Check(!((Rectangle)Call(form,"CaptureBounds")).IsEmpty && ((Button)Get(form,"readOnce")).Enabled,"Selecting an available monitor restores the action");
             Put(form,"screenWanted",true); Put(form,"screenArmed",true); Put(form,"screenSession","watch");
             Message(form,"type","screen","session_id","watch","language","ja","text","Watch.","original","見る");
+            Check((string)Get(history[history.Count-1],"Label")=="SCREEN (automatic) / Japanese" &&
+                ((RichTextBox)Get(form,"output")).Text.Contains("SCREEN (automatic) / Japanese") &&
+                (string)Call(vr,"SourceLabel",1,0L)=="SCREEN / Japanese",
+                "Automatic screen captions have distinct transcript provenance and retain the existing live source label");
+            int recorded=history.Count;
+            Message(form,"type","capture_state","channel","screen","session_id","watch","state","active","sampled",true,
+                "message","No confirmed foreign text. LiveTranslate covers 50% of this capture.");
+            Message(form,"type","screen_clear","channel","screen","session_id","watch");
+            Check(history.Count==recorded && (string)Get(history[recorded-1],"Label")=="SCREEN (automatic) / Japanese" &&
+                Call(vr,"Read",1,0L)==null,
+                "A later empty scan clears live output while retaining labelled transcript history");
             Call(form,"HandleWorkerExit",identity); // Disposes our extra process handle, never stops a process.
             Check(!(bool)Get(form,"connected") && !(bool)Get(form,"screenWanted") && (bool)Get(form,"screenArmed"),"A disconnect preserves screen intent and retires capture");
             Check(Get(form,"worker")==null && Get(form,"inputWriter")==null && ((IDictionary)Get(form,"pending")).Count==0,"Disconnected worker and pending requests are released");

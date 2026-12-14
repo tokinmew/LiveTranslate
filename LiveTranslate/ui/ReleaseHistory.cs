@@ -25,6 +25,11 @@ namespace LiveTranslate
         // Keep the newest release first. These notes ship with the application
         // so the installed release history is also available offline.
         internal static readonly ReleaseNote[] Releases = {
+            new ReleaseNote("0.8.2", "Browser capture and sign placement fixes",
+                "Visible application (browsers) samples only the selected window's visible client area when background capture cannot produce a frame. Keep the entire window visible and uncovered; no automatic desktop fallback is used.",
+                "Screen overlays are clipped to the selected capture area. Moving, resizing or hiding the selected application clears old labels, and late results from its previous position cannot paint over other windows.",
+                "Fixed a Japanese sign being split beside a thin horizontal glyph. The supplied Tokyo arch is confirmed with a tight capture and Japanese selected; full-photo recognition, tiny vertical signs and automatic language selection remain incomplete.",
+                "This public patch remains prototype work with manual PC and headset checks open. Unfinished prototype work stays in 0.8.x; 0.9 is reserved for final revisions of a working prototype. 1.0 requires all original intended features implemented and working with minimal bugs."),
             new ReleaseNote("0.8.1", "Capture fixes and clearer recognition checks",
                 "Read once and Preview briefly reveal target text behind overlapping LiveTranslate windows, then restore the dashboard. Watching reports when the dashboard covers the target. Preview is a direct button and includes clearly labelled recognition details.",
                 "Selected Chinese, Japanese and Korean screen reading now uses the whole-scene icon and fragment safeguards previously applied to Auto. Brief text disappearance and return no longer floods the transcript with the same caption; real wording changes remain visible.",

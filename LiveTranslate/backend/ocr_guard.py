@@ -69,10 +69,17 @@ def english_observation(word):
     # An English OCR engine looking at Hangul can report short approximations
     # such as "7", "|" and "Ch.". Those are unreliable evidence for masking.
     core = word.strip(".,:;!?()[]{}'\"-")
-    letters = re.sub("[^a-zA-Z]", "", core)
-    if len(letters) >= 3 and re.search("[aeiouy]", letters, re.I):
+    # Do not concatenate disconnected guesses such as i%JFF0 or 7h7dI.
+    # Windows' English reader can produce these from genuine CJK words.
+    # A contiguous readable token is evidence; assorted Latin-looking strokes
+    # become useful only beside corroborating English words/keycaps below.
+    if any(len(letters) >= 3 and re.search("[aeiouy]", letters, re.I)
+           for letters in re.findall("[a-zA-Z]+", core)):
         return True
-    return bool(re.fullmatch(r"[0-9][0-9:.,/-]{2,}", core))
+    # An isolated plain number is also a common Hangul approximation. Keep
+    # formatted times/dates, and let EnglishGuard retain plain numbers on a
+    # row already supported by real English words or keyboard-key geometry.
+    return bool(re.fullmatch(r"[0-9][0-9:.,/-]{2,}", core) and re.search(r"[:.,/-]", core))
 
 
 def plain_horizontal_rows(image, limit=7):
@@ -469,6 +476,31 @@ def filter_desktop_fragments(text, positions, verified_spans=()):
         spans = available[line].popleft() if available[line] else ()
         row = len(rows)
         rows.append(line)
+        # A sparse English UI can produce one plausible kana/kanji surrounded
+        # by separate equals, toolbar or underline strokes. Rereading that
+        # same crop with the same biased model can repeat the whole guess at
+        # high confidence; it does not turn those disconnected marks into a
+        # short foreign label. Keep clean labels and established prose, and
+        # leave deliberately selected crops on their separate label path.
+        normalized = unicodedata.normalize("NFKC", line)
+        glyph_count = sum(has_target_script(ch) for ch in normalized)
+        # A whole English feedback/control row can end in two icons that a
+        # forced reader renders as one kana plus a circled number/symbol. An
+        # exact reread of the first icon remains ambiguous. Require actual
+        # foreign-word context in that narrow mixed-row case; clean single
+        # characters, multi-character labels and foreign sentences retain
+        # their existing proof paths. Deliberate crops never call this guard.
+        latin_anchors = sum(english_observation(token) for token in re.findall(r"[A-Za-z]+", line))
+        decorative = any(has_target_script(token) and
+                         any(unicodedata.category(ch) in ("No", "So", "Sk") for ch in token)
+                         for token in line.split())
+        if glyph_count == 1 and latin_anchors >= 2 and decorative:
+            continue
+        stroke_tokens = [token for token in normalized.split()
+                         if token and set(token) <= set("=~_^|\\")]
+        if (glyph_count <= 2 and len(stroke_tokens) >= 2 and
+                sum(map(len, stroke_tokens)) >= glyph_count):
+            continue
         for start, end, box in spans:
             if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(line)
                     or not isinstance(box, (tuple, list)) or len(box) != 4
@@ -508,8 +540,18 @@ def filter_desktop_fragments(text, positions, verified_spans=()):
         centers = [(box[1] + box[3]) / 2 for box in ordered]
         row_glyphs = "".join(ch for ch in compact(rows[row]) if has_target_script(ch))
         complete_source = glyphs == row_glyphs
+        # Native OCR can give an earlier token the envelope of several later
+        # tokens. Measure the union's coverage: a narrow overlapping token must
+        # not move the covered edge backward and invent a gap in real prose.
+        right_edge = ordered[0][2]
+        connected = True
+        for box in ordered[1:]:
+            if box[0] - right_edge > 1.5 * height:
+                connected = False
+                break
+            right_edge = max(right_edge, box[2])
         compact_row = (max(centers) - min(centers) <= 0.7 * height and
-                       all(right[0] - left[2] <= 1.5 * height for left, right in zip(ordered, ordered[1:])))
+                       connected)
         if (complete_source and len(glyphs) >= 2 and verified(rows[row], union_box)
                 and compact_row and 0.55 <= (union_box[2] - union_box[0]) / len(glyphs) /
                     (union_box[3] - union_box[1]) <= 1.35):
@@ -692,7 +734,14 @@ def verify_hangul_suffixes(image, raw, tsv, observations, read):
     """Check a short Latin OCR guess embedded inside an otherwise clear Hangul word."""
     if not observations or not any(_hangul(ch) for ch in raw):
         return observations
-    guesses = [hit for hit in observations if re.fullmatch(r"[B-DF-HJ-NP-TV-Z]{2,4}[-.]?",hit.text)]
+    def acronym(hit):
+        return bool(re.fullmatch(r"[B-DF-HJ-NP-TV-Z]{2,4}[-.]?", hit.text))
+    def confusable(hit):
+        # Windows English OCR can render a Hangul suffix as 0.11, AIOII or
+        # Oil. This character shape alone is never enough to release a veto:
+        # it additionally needs an overlapping native suffix envelope below.
+        return bool(re.fullmatch(r"[0-9AOIilo|.,:/-]{2,6}", hit.text))
+    guesses = [hit for hit in observations if acronym(hit) or confusable(hit)]
     if not guesses:
         return observations
     rows = {}
@@ -712,8 +761,21 @@ def verify_hangul_suffixes(image, raw, tsv, observations, read):
             if not overlaps or overlaps[0] == 0:
                 continue
             start, end = overlaps[0]-1, overlaps[-1]+1
+            if not acronym(hit) and len(overlaps) > 1:
+                start = overlaps[0]
             term = "".join(w.text for w in words[start:end])
-            if (len(term) >= 3 and all(_hangul(c) for c in term) and term in raw and
+            source_words = words[start:end]
+            overlapping = False
+            for first, second in zip(source_words, source_words[1:]):
+                a, b = first.box, second.box
+                dx = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+                dy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+                if (b[0] > a[0] and dx >= .5 * min(a[2]-a[0], b[2]-b[0]) and
+                        dy >= .5 * min(a[3]-a[1], b[3]-b[1])):
+                    overlapping = True
+            qualified = acronym(hit) or (confusable(hit) and overlapping)
+            if (qualified and len(term) >= (3 if acronym(hit) else 2) and
+                    all(_hangul(c) for c in term) and term in raw and
                     all(w.confidence >= 88 for w in words[start:end]) and
                     sum(sum(_hangul(c) for c in w.text) for i,w in enumerate(words)
                         if i not in overlaps and w.confidence >= 85) >= 6):
@@ -732,7 +794,9 @@ def verify_hangul_suffixes(image, raw, tsv, observations, read):
         if r <= x or b <= y:
             continue
         checked = read(image.crop((x,y,r,b)), "kor", 7, min(1.2,remaining))
-        if checked and "".join(c for c in checked[0] if _hangul(c)) == hangul:
+        if (checked and "".join(c for c in checked[0] if _hangul(c)) == hangul and
+                "".join(c for c in checked[0] if c.isascii() and c.isdigit()) ==
+                "".join(c for c in letters if c.isascii() and c.isdigit())):
             unconfirmed.update((h.text,h.box) for h in suffix_hits)
     return [h for h in observations if (h.text,h.box) not in unconfirmed]
 

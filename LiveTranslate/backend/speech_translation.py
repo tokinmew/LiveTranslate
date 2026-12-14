@@ -84,22 +84,30 @@ class NllbTranslator:
                 continue
             decoded[key] = []
             for sentence in _sentence_parts(text):
+                # The same known complete greeting keeps its conventional
+                # meaning inside a longer caption. Do not replace words inside
+                # an ordinary sentence or apply incoming conventions to replies.
+                conventional = standalone_translation(sentence, lang) if target == "en" else None
+                if conventional:
+                    decoded[key].append(conventional)
+                    continue
                 for chunk in _token_chunks(sentence, self.tokens):
                     sources.append([source_tag, *chunk, "</s>"])
-                    owners.append(key)
+                    owners.append((key, len(decoded[key])))
+                    decoded[key].append("")
         if sources:
             limit = min(768, max(96, max(map(len, sources)) * 4 + 16))
             results = self.model.translate_batch(sources, target_prefix=[[target_tag] for _ in sources],
                                                  beam_size=4, max_batch_size=512, batch_type="tokens",
                                                  max_input_length=0, max_decoding_length=limit,
                                                  no_repeat_ngram_size=4)
-            for key, result in zip(owners, results, strict=True):
+            for (key, slot), result in zip(owners, results, strict=True):
                 tokens = result.hypotheses[0]
                 if len(tokens) >= limit:
                     raise ValueError("A translation reached the model output limit. Try a shorter sentence.")
                 if tokens[:1] == [target_tag]:
                     tokens = tokens[1:]
-                decoded[key].append(self.tokens.decode(tokens).strip())
+                decoded[key][slot] = self.tokens.decode(tokens).strip()
         values = {key: " ".join(value).strip() for key, value in decoded.items()}
         for key, value in values.items():
             if len(key[1]) <= 2048 and value:

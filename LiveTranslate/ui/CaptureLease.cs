@@ -11,6 +11,8 @@ namespace LiveTranslate
         private const int BeginScreenSample = 0x8000 + 0x241;
         private const int EndScreenSample = BeginScreenSample + 1;
         private const int BeginManualScreenSample = BeginScreenSample + 2;
+        private const int BeginVisibleScreenSample = BeginScreenSample + 3;
+        private const int BeginManualVisibleScreenSample = BeginScreenSample + 4;
         private const string CaptureCoordinator = "LiveTranslate.ScreenSample.v1";
         private const string ManualSampleHidden = "LiveTranslate.ManualSampleHidden.v1";
         private int sampleToken;
@@ -57,12 +59,22 @@ namespace LiveTranslate
                 if (!closing) window.Opacity = saved.Value;
             }
             manualSampleWindows.Clear();
-            if (!closing && screenCaptions != null) screenCaptions.EndCapturePause();
+            if (!closing && screenCaptions != null)
+            {
+                try
+                {
+                    // Opacity and the sampling token are already restored.
+                    // A queued result must not reappear over the dashboard or
+                    // a different window that covered the source mid-sample.
+                    if (captureApplication != null) ObserveApplicationOverlay(false);
+                }
+                finally { screenCaptions.EndCapturePause(); }
+            }
         }
 
         private void PrepareManualScreenSample()
         {
-            if (captureApplication != null) return;
+            if (captureApplication != null && !captureApplication.VisiblePixels) return;
             Rectangle target = CaptureBounds();
             var windows = new List<Form>();
             foreach (Form window in Application.OpenForms) windows.Add(window);
@@ -79,7 +91,8 @@ namespace LiveTranslate
 
         private bool HandleCaptureLeaseMessage(ref Message message)
         {
-            if (message.Msg != BeginScreenSample && message.Msg != EndScreenSample && message.Msg != BeginManualScreenSample) return false;
+            if (message.Msg != BeginScreenSample && message.Msg != EndScreenSample && message.Msg != BeginManualScreenSample &&
+                message.Msg != BeginVisibleScreenSample && message.Msg != BeginManualVisibleScreenSample) return false;
             message.Result = IntPtr.Zero;
             long token = message.WParam.ToInt64();
             if (closing || screenCaptions == null || worker == null || token <= 0 || token > Int32.MaxValue)
@@ -111,8 +124,9 @@ namespace LiveTranslate
             sampleTimeout.Start();
             try
             {
-                bool hidden = screenCaptions.BeginCapturePause();
-                if (message.Msg == BeginManualScreenSample) PrepareManualScreenSample();
+                bool forceHide = message.Msg == BeginVisibleScreenSample || message.Msg == BeginManualVisibleScreenSample;
+                bool hidden = screenCaptions.BeginCapturePause(forceHide);
+                if (message.Msg == BeginManualScreenSample || message.Msg == BeginManualVisibleScreenSample) PrepareManualScreenSample();
                 if ((hidden || manualSampleWindows.Count > 0) && DwmFlush() < 0)
                     ReleaseScreenSample();
                 else

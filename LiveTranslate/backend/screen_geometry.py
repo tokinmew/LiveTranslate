@@ -121,14 +121,28 @@ def trim_oversized_word(image, box, typical_height):
     return box
 
 
-def _separate_labels(first, second):
+def _horizontal_glyph_scale(box, text):
+    height = box[3] - box[1]
+    width = box[2] - box[0]
+    # A single upright Han/kana glyph such as 一 can have a short ink box
+    # despite sharing its neighbors' font size. Its horizontal extent is a
+    # better spacing scale. Do not enlarge a smaller multi-character label.
+    if width > 2 * height and len(text.strip()) == 1:
+        from ocr_guard import has_target_script
+        if has_target_script(text.strip()):
+            return width
+    return height
+
+
+def _separate_labels(first, second, first_text="", second_text=""):
     """Treat a full glyph-sized gutter as a label break in the writing direction."""
     left, top, right, bottom = first
     x, y, end_x, end_y = second
     gap_x = max(x - right, left - end_x)
     gap_y = max(y - bottom, top - end_y)
     if gap_y <= 0:
-        em = min(bottom - top, end_y - y)
+        em = min(_horizontal_glyph_scale(first, first_text),
+                 _horizontal_glyph_scale(second, second_text))
         return gap_x >= max(6, 1.2 * em)
     if gap_x <= 0:
         # Vertically stacked Japanese glyphs within the same column should
@@ -146,8 +160,8 @@ def line_regions(line, words):
     group = []
     for pos, end, box in words:
         if group:
-            prev = group[-1][2]
-            if _separate_labels(prev, box):
+            begin, stop, prev = group[-1]
+            if _separate_labels(prev, box, line[begin:stop], line[pos:end]):
                 split = group[-1][1]
                 yield line[start:split], [(s - start, e - start, b) for s, e, b in group]
                 start, group = split, []

@@ -12,10 +12,11 @@ namespace LiveTranslate
         {
             internal readonly string Text;
             internal readonly Rectangle Source;
+            internal readonly Rectangle Viewport;
             internal readonly string Cover;
             internal readonly Color Panel;
-            internal Entry(string text, Rectangle source, string cover, Color panel)
-            { Text = text; Source = source; Cover = cover; Panel = panel; }
+            internal Entry(string text, Rectangle source, Rectangle viewport, string cover, Color panel)
+            { Text = text; Source = source; Viewport = viewport; Cover = cover; Panel = panel; }
         }
 
         private readonly Func<Rectangle, Rectangle> getWorkArea;
@@ -24,7 +25,7 @@ namespace LiveTranslate
         private readonly Timer oneShot = new Timer { Interval = 12000 };
         private Rectangle[] lastLayout = new Rectangle[0];
         private bool enabled = true;
-        private bool capturePaused;
+        private bool capturePaused, captureForceHide;
         internal event Action LayoutChanged;
 
         internal ScreenCaptionLayer() : this(delegate(Rectangle source) {
@@ -52,6 +53,15 @@ namespace LiveTranslate
         {
             oneShot.Stop();
             current.Clear();
+            // OCR coordinates refer to one sampled viewport. An invalid or
+            // moved source must not leave labels on another application or
+            // display. Preserve the full source box for cover/text alignment;
+            // the overlay crops its painting to this captured viewport.
+            if (capture.Width <= 0 || capture.Height <= 0)
+            {
+                SetEnabled(show);
+                return;
+            }
             foreach (object item in regions)
             {
                 var row = item as Dictionary<string, object>;
@@ -68,7 +78,9 @@ namespace LiveTranslate
                 int rgb;
                 Color panel = Number(row, "background_rgb", out rgb) && rgb >= 0 && rgb <= 0xffffff
                     ? Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255) : Color.Empty;
-                current.Add(new Entry(text, new Rectangle(left, top, width, height), cover as string, panel));
+                Rectangle source = new Rectangle(left, top, width, height);
+                if (!source.IntersectsWith(capture)) continue;
+                current.Add(new Entry(text, source, capture, cover as string, panel));
                 if (current.Count >= 32) break;
             }
             if (show && current.Count > 0 && windows.Count > 0) BindExistingWindows();
@@ -79,7 +91,7 @@ namespace LiveTranslate
         private CaptionOverlay NewWindow()
         {
             var window = new CaptionOverlay(getWorkArea, true);
-            window.SetCapturePaused(capturePaused);
+            window.SetCapturePaused(capturePaused, captureForceHide);
             return window;
         }
 
@@ -136,7 +148,8 @@ namespace LiveTranslate
             for (int i = 0; i < visible; i++)
             {
                 if (i == windows.Count) windows.Add(NewWindow());
-                windows[i].PresentSource(current[i].Text, current[i].Source, current[i].Cover, current[i].Panel);
+                windows[i].PresentSource(current[i].Text, current[i].Source, current[i].Cover, current[i].Panel,
+                    current[i].Viewport);
             }
             for (int i = visible; i < windows.Count; i++) windows[i].ClearCaption();
             NotifyLayout();
@@ -163,17 +176,19 @@ namespace LiveTranslate
             SetEnabled(enabled);
         }
 
-        internal bool BeginCapturePause()
+        internal bool BeginCapturePause(bool forceHide = false)
         {
             capturePaused = true;
+            captureForceHide |= forceHide;
             bool hidden = false;
-            foreach (CaptionOverlay window in windows) hidden |= window.SetCapturePaused(true);
+            foreach (CaptionOverlay window in windows) hidden |= window.SetCapturePaused(true, captureForceHide);
             return hidden;
         }
 
         internal void EndCapturePause()
         {
             capturePaused = false;
+            captureForceHide = false;
             bool restored = false;
             foreach (CaptionOverlay window in windows) restored |= window.SetCapturePaused(false);
             // Speech may have arrived while the source windows were hidden for capture.

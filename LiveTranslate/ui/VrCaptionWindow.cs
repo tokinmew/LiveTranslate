@@ -312,11 +312,7 @@ namespace LiveTranslate
                 body.MouseDown += delegate { manualReading[channel] = true; };
                 body.MouseWheel += delegate { manualReading[channel] = true; };
                 body.KeyDown += delegate { manualReading[channel] = true; };
-                body.VScroll += delegate
-                {
-                    if (Control.MouseButtons == MouseButtons.Left) manualReading[channel] = true;
-                    if (manualReading[channel]) UpdatePage(channel, Clock.ElapsedMilliseconds);
-                };
+                body.VScroll += delegate { CaptionScrolled(channel, Control.MouseButtons); };
                 viewport.SizeChanged += delegate
                 {
                     if (reflowPending || !IsHandleCreated || Disposing || IsDisposed) return;
@@ -522,6 +518,14 @@ namespace LiveTranslate
 
         // Read the native word-wrapped lines so paging follows the actual window size
         // and font. Leave the complete text in the control for selection and copying.
+        internal void CaptionScrolled(int channel, MouseButtons buttons)
+        {
+            // Programmatic paging also raises VScroll. A left click in another
+            // application must not claim manual control of this caption.
+            if (buttons == MouseButtons.Left && bodies[channel].Capture) manualReading[channel] = true;
+            if (manualReading[channel]) UpdatePage(channel, Clock.ElapsedMilliseconds);
+        }
+
         int UpdatePage(int index, long now)
         {
             RichTextBox body = bodies[index];

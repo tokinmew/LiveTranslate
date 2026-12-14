@@ -108,6 +108,52 @@ class MultilingualTextTests(unittest.TestCase):
         self.assertEqual(results, engine.translate_many([('zh', source), ('zh', source)]))
         self.assertEqual(1, engine.model.calls)
 
+    @staticmethod
+    def _recording_translator():
+        class Tokenizer:
+            def encode(self, text, out_type=str): return list(text)
+            def decode(self, tokens): return ''.join(tokens)
+        class Model:
+            def __init__(self): self.inputs = []
+            def translate_batch(self, values, **kwargs):
+                self.inputs.extend(values)
+                return [Mock(hypotheses=[[kwargs['target_prefix'][i][0],
+                                          *('MODEL[' + ''.join(value[1:-1]) + ']')]])
+                        for i, value in enumerate(values)]
+        engine = NllbTranslator.__new__(NllbTranslator)
+        engine._recent, engine.tokens, engine.model = OrderedDict(), Tokenizer(), Model()
+        return engine
+
+    def test_nllb_reuses_known_greetings_inside_multisentence_text_in_order(self):
+        engine = self._recording_translator()
+        text = 'Abre la puerta. Hola. No cierres la ventana. Gracias.'
+        self.assertEqual(['MODEL[Abre la puerta.] Hello. MODEL[No cierres la ventana.] Thank you.'],
+                         engine.translate_many([('es', text)]))
+        self.assertEqual(['Abre la puerta.', 'No cierres la ventana.'],
+                         [''.join(value[1:-1]) for value in engine.model.inputs])
+        self.assertEqual(engine.translate_many([('es', text)]),
+                         engine.translate_many([('es', text)]))
+        self.assertEqual(2, len(engine.model.inputs))
+
+    def test_nllb_multisentence_known_greetings_need_no_inference(self):
+        engine = self._recording_translator()
+        self.assertEqual(['Hello. Thank you.'], engine.translate_many([('es', 'Hola. Gracias.')]))
+        self.assertEqual([], engine.model.inputs)
+
+    def test_nllb_conventions_do_not_rewrite_embedded_words_or_other_languages(self):
+        engine = self._recording_translator()
+        inputs = [('es', 'Dijo hola. No dijo gracias.'), ('de', 'Bonjour. Danke.')]
+        self.assertEqual(['MODEL[Dijo hola.] MODEL[No dijo gracias.]', 'MODEL[Bonjour.] Thank you.'],
+                         engine.translate_many(inputs))
+        self.assertEqual(['spa_Latn', 'spa_Latn', 'deu_Latn'],
+                         [value[0] for value in engine.model.inputs])
+
+    def test_nllb_reply_direction_does_not_apply_incoming_greeting_conventions(self):
+        engine = self._recording_translator()
+        self.assertEqual(['MODEL[Hola.] MODEL[Gracias.]'],
+                         engine.translate_many([('en', 'Hola. Gracias.')], target='es'))
+        self.assertEqual(['eng_Latn', 'eng_Latn'], [value[0] for value in engine.model.inputs])
+
 
 if __name__ == '__main__':
     unittest.main()

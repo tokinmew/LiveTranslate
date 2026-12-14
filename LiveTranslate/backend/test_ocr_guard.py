@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from ocr_guard import (EnglishGuard, Word, combine_row_results, corroborate_lines, filter_desktop_fragments, filter_words, has_target_script,
                        join_vertical_glyphs, overlapping_text_lines, parse_tsv, plain_horizontal_rows,
-                       prefer_korean_row, prefer_single_line, uncertain_korean_row, weak_foreign_line)
+                       prefer_korean_row, prefer_single_line, uncertain_korean_row, verify_hangul_suffixes, weak_foreign_line)
 
 
 def tsv(text, x, confidence=95, y=5, line=1, width=24):
@@ -127,6 +127,62 @@ class OcrGuardTests(unittest.TestCase):
             self.assertEqual(["File","XP","Options"],[r.text for r in EnglishGuard().detect(img)])
         self.assertEqual(20008,len(run.call_args.kwargs["input"]))
 
+    def test_english_reader_does_not_join_disconnected_latin_guesses_into_words(self):
+        # Actual English-reader approximations of clean Chinese/Korean source
+        # rows. Removing punctuation/digits first falsely combines separate
+        # fragments into a supposed vowel-bearing English word.
+        image = MagicMock(size=(200, 100), width=200, height=100)
+        image.convert().tobytes.return_value = bytes(20000)
+        output = (b"0\t12\t12\t177\t43\ti%JFF0\n"
+                  b"1\t54\t51\t111\t83\t7h7dI\n"
+                  b"2\t121\t51\t146\t83\t011\n")
+        with patch("ocr_guard.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=output)):
+            self.assertEqual([], EnglishGuard().detect(image))
+
+    def test_english_numbers_remain_when_actual_words_corroborate_the_row(self):
+        image = MagicMock(size=(300, 100), width=300, height=100)
+        image.convert().tobytes.return_value = bytes(30000)
+        output = (b"0\t12\t12\t72\t43\tTime\n"
+                  b"0\t82\t12\t172\t43\tremaining\n"
+                  b"0\t182\t12\t212\t43\t011\n"
+                  b"1\t12\t51\t92\t83\t12:30\n")
+        with patch("ocr_guard.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=output)):
+            self.assertEqual(["Time", "remaining", "011", "12:30"],
+                             [word.text for word in EnglishGuard().detect(image)])
+
+    def hangul_suffix_case(self):
+        from PIL import Image
+        raw = "다음 기차는 몇 시에 출발하나요?"
+        terms = [("다음", 12, 58), ("기", 91, 19), ("차", 123, 22),
+                 ("는", 154, 21), ("몇", 195, 24), ("시", 236, 56),
+                 ("에", 272, 24), ("출", 315, 23), ("발", 350, 20),
+                 ("하나요?", 375, 106)]
+        data = "\n".join(tsv(term, x, 93, y=12, width=width) for term, x, width in terms)
+        return Image.new("L", (520, 60), 255), raw, data
+
+    def test_numeric_or_confusable_latin_guess_needs_verified_overlapping_hangul_suffix(self):
+        frame, raw, data = self.hangul_suffix_case()
+        for guess, box in (("0.11", (268, 11, 293, 43)), ("AIOII", (236, 12, 292, 42))):
+            with self.subTest(guess=guess):
+                observation = Word(guess, box)
+                self.assertEqual([], verify_hangul_suffixes(frame, raw, data, [observation], lambda *a: (raw, data)))
+                self.assertEqual([observation], verify_hangul_suffixes(frame, raw, data, [observation], lambda *a: ("다음 기차는 몇 시 출발하나요?", data)))
+                # A same-row English label separated from source text still
+                # receives the independent English veto, even on an exact read.
+                separate = data.replace("\t236\t12\t56\t", "\t236\t12\t24\t")
+                self.assertEqual([observation], verify_hangul_suffixes(frame, raw, separate, [observation], lambda *a: (raw, separate)))
+
+    def test_known_mixed_english_and_numeric_labels_cannot_be_released_as_hangul(self):
+        from PIL import Image
+        frame = Image.new("L", (600, 80), 255)
+        raw = "다음 기차는 Oil AIO 0.11 출발하나요?"
+        terms = [("다음", 0), ("기차는", 60), ("Oil", 130), ("AIO", 180), ("0.11", 230), ("출발하나요?", 300)]
+        data = "\n".join(tsv(term, x, 96, width=45) for term, x in terms)
+        observations = [Word("Oil", (130, 5, 175, 25)), Word("AIO", (180, 5, 225, 25)), Word("0.11", (230, 5, 275, 25))]
+        read = MagicMock(return_value=(raw, data))
+        self.assertEqual(observations, verify_hangul_suffixes(frame, raw, data, observations, read))
+        read.assert_not_called()
+
     def test_unavailable_guard_skips_repeated_process_startup(self):
         img=MagicMock(size=(100,100),width=100,height=100)
         img.convert().tobytes.return_value=bytes(10000)
@@ -164,6 +220,54 @@ class DesktopFragmentTests(unittest.TestCase):
                 positions = [self.fragment("東", (0, 0, 20, 20)), self.fragment("京", second)]
                 self.assertEqual("", filter_desktop_fragments("東\n京", positions))
                 self.assertEqual([], positions)
+
+    def test_detached_stroke_noise_cannot_verify_a_short_foreign_guess(self):
+        # Repeating the same biased OCR on an English UI crop is not proof
+        # when its only source glyph is surrounded by disconnected strokes.
+        for source in ("= = ドー", "== 本 == ~", "| | ゴー", "_ _ 入口"):
+            with self.subTest(source=source):
+                box = (0, 0, 20 * len(source.replace(" ", "")), 20)
+                positions = [self.fragment(source, box)]
+                proof = [Word(source, box, 99)]
+                self.assertEqual("", filter_desktop_fragments(source, positions, proof))
+                self.assertEqual([], positions)
+
+    def test_english_feedback_row_cannot_verify_a_lone_glyph_beside_symbol_icons(self):
+        # Native replay of a saved English documentation page read its two
+        # thumbs feedback icons as の②. The first icon was even reproduced as
+        # の at confidence 91.6, so a same-reader exact crop is not sufficient.
+        source = "Was this page helpful の②"
+        box = (1166, 376, 1179, 391)
+        positions = [(source, [(22, 23, box)])]
+        self.assertEqual("", filter_desktop_fragments(source, positions, [Word("の", box, 91.6)]))
+        self.assertEqual([], positions)
+
+    def test_symbol_adornments_do_not_ban_genuine_source_labels_or_sentences(self):
+        for source, begin, end in (("Help page 設定①", 10, 12),
+                                   ("Page help 本", 10, 11),
+                                   ("Help page 本 ©", 10, 11),
+                                   ("Page help 門 ★", 10, 11),
+                                   ("次の電車は何時ですか。②", 0, 10),
+                                   ("の②", 0, 1)):
+            with self.subTest(source=source):
+                target = source[begin:end]
+                box = (0, 0, max(20, 20 * len(target)), 20)
+                positions = [(source, [(begin, end, box)])]
+                self.assertEqual(source, filter_desktop_fragments(source, positions, [Word(target, box, 96)]))
+
+    def test_clean_short_signs_are_not_banned_with_the_noisy_fragment(self):
+        for source in ("ゴー", "ドア", "入口", "本"):
+            with self.subTest(source=source):
+                box = (0, 0, 20 * len(source), 20)
+                positions = [self.fragment(source, box)]
+                self.assertEqual(source, filter_desktop_fragments(
+                    source, positions, [Word(source, box, 99)]))
+
+    def test_border_strokes_do_not_erase_an_established_foreign_sentence(self):
+        source = "= = 窓を開けてください。 ="
+        box = (0, 0, 20 * len(source.replace(" ", "")), 20)
+        positions = [self.fragment(source, box)]
+        self.assertEqual(source, filter_desktop_fragments(source, positions))
 
     def test_real_adjacent_short_cjk_runs_remain(self):
         for source in ("東京", "はい", "한국", "口に入る", "次の電車は何時ですか"):
@@ -313,6 +417,19 @@ class DesktopFragmentTests(unittest.TestCase):
                  (4, 5, (-110, -25, -102, -15)),
                  (5, 7, (-98, -30, -58, -10)),
                  (7, 10, (-54, -44, -29, 2))]
+        positions = [(source, spans)]
+        self.assertEqual(source, filter_desktop_fragments(source, positions))
+
+    def test_overlapping_envelope_does_not_break_connected_sentence_row(self):
+        # Real native OCR of an authored clean sentence assigned 午後 a broad
+        # envelope overlapping the next three tokens. A later narrow box must
+        # not reset the row's covered right edge and create an artificial gap.
+        source = "この店は午後九時に閉まります。"
+        spans = [(0, 2, (41, 85, 63, 108)), (2, 3, (103, 80, 136, 110)),
+                 (3, 4, (142, 82, 168, 109)), (4, 6, (173, 80, 404, 110)),
+                 (6, 7, (262, 80, 301, 111)), (7, 8, (299, 80, 327, 111)),
+                 (8, 9, (325, 80, 367, 111)), (9, 12, (418, 81, 434, 109)),
+                 (12, 14, (449, 81, 522, 111))]
         positions = [(source, spans)]
         self.assertEqual(source, filter_desktop_fragments(source, positions))
         self.assertEqual([(source, spans)], positions)

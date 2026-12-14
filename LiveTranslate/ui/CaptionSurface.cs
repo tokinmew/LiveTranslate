@@ -79,7 +79,8 @@ namespace LiveTranslate
 
         internal static void Paint(Graphics canvas, Size size, bool source, Font face, IList<string> lines,
             int first, int count, int lineHeight, int horizontalPadding, int verticalPadding, int dpi,
-            bool highContrast, Bitmap cover, Point coverOffset, Color panel, bool driverFallback = false)
+            bool highContrast, Bitmap cover, Point coverOffset, Color panel, bool driverFallback = false,
+            Size sourceSize = default(Size), Point textOffset = default(Point))
         {
             canvas.PageUnit = GraphicsUnit.Pixel;
             canvas.Clear(driverFallback && !source && !highContrast ? SpeechTransparencyKey : Color.Transparent);
@@ -95,6 +96,27 @@ namespace LiveTranslate
             else if (source)
                 // Only source-glyph repairs are opaque. Every other pixel belongs to the live desktop.
                 canvas.DrawImageUnscaled(cover, coverOffset.X, coverOffset.Y);
+            // The visible HWND may be only a slice of the sampled sign. Keep
+            // both its original glyph layout and its repair in source pixels;
+            // the viewport clips them together instead of stretching either.
+            GraphicsState state = canvas.Save();
+            try
+            {
+                if (source && sourceSize.Width > 0 && sourceSize.Height > 0)
+                {
+                    canvas.TranslateTransform(textOffset.X, textOffset.Y);
+                    size = sourceSize;
+                }
+                PaintText(canvas, size, source, face, lines, first, count, lineHeight,
+                    horizontalPadding, verticalPadding, dpi, highContrast, backdrop);
+            }
+            finally { canvas.Restore(state); }
+        }
+
+        private static void PaintText(Graphics canvas, Size size, bool source, Font face, IList<string> lines,
+            int first, int count, int lineHeight, int horizontalPadding, int verticalPadding, int dpi,
+            bool highContrast, Color backdrop)
+        {
             canvas.SmoothingMode = SmoothingMode.AntiAlias;
             if (face == null || lines == null || first < 0 || first >= lines.Count || count <= 0) return;
             count = Math.Min(count, lines.Count - first);
@@ -144,14 +166,16 @@ namespace LiveTranslate
         // Also usable without a window for deterministic verification of the pixels.
         internal static Bitmap Create(Size size, bool source, Font face, IList<string> lines, int first, int count,
             int lineHeight, int horizontalPadding, int verticalPadding, int dpi, bool highContrast,
-            Bitmap cover = null, Point coverOffset = default(Point), Color panel = default(Color))
+            Bitmap cover = null, Point coverOffset = default(Point), Color panel = default(Color),
+            Size sourceSize = default(Size))
         {
             var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
             try
             {
                 using (Graphics graphics = Graphics.FromImage(bitmap))
                     Paint(graphics, size, source, face, lines, first, count, lineHeight, horizontalPadding,
-                        verticalPadding, dpi, highContrast, cover, coverOffset, panel);
+                        verticalPadding, dpi, highContrast, cover, coverOffset, panel, false, sourceSize,
+                        sourceSize.Width > 0 && sourceSize.Height > 0 ? coverOffset : Point.Empty);
                 return bitmap;
             }
             catch { bitmap.Dispose(); throw; }
@@ -209,7 +233,9 @@ namespace LiveTranslate
                 using (Graphics canvas = Graphics.FromImage(bitmap))
                     Paint(canvas, bounds.Size, source, face, lines, first, count, lineHeight, horizontalPadding,
                         verticalPadding, dpi, SystemInformation.HighContrast, cover,
-                        new Point(sourceBounds.X - bounds.X, sourceBounds.Y - bounds.Y), panel);
+                        new Point(sourceBounds.X - bounds.X, sourceBounds.Y - bounds.Y), panel, false,
+                        source ? sourceBounds.Size : Size.Empty,
+                        source ? new Point(sourceBounds.X - bounds.X, sourceBounds.Y - bounds.Y) : Point.Empty);
                 previous = SelectObject(memory, dib);
                 if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return false;
                 Point position = bounds.Location, origin = Point.Empty;

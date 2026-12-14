@@ -14,8 +14,9 @@ namespace LiveTranslate
         internal IntPtr Handle;
         internal uint ProcessId;
         internal string Title;
-        internal ApplicationCaptureTarget(IntPtr handle, uint processId, string title)
-        { Handle = handle; ProcessId = processId; Title = title; }
+        internal bool VisiblePixels;
+        internal ApplicationCaptureTarget(IntPtr handle, uint processId, string title, bool visiblePixels = false)
+        { Handle = handle; ProcessId = processId; Title = title; VisiblePixels = visiblePixels; }
     }
 
     internal static class ApplicationCapture
@@ -30,7 +31,22 @@ namespace LiveTranslate
         [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr handle, out NativeRect rect);
         [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr handle, ref Point point);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetTopWindow(IntPtr handle);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr handle, uint command);
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr handle, out NativeRect rect);
+        [DllImport("user32.dll", EntryPoint = "GetPropW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetMarker(IntPtr handle, string name);
+        [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(IntPtr handle,
+            out uint key, out byte alpha, out uint flags);
+        [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr handle,
+            uint attribute, out uint value, int size);
         [StructLayout(LayoutKind.Sequential)] private struct NativeRect { internal int Left, Top, Right, Bottom; }
+
+        private static bool Cloaked(IntPtr handle)
+        {
+            uint value;
+            return DwmGetWindowAttribute(handle, 14, out value, sizeof(uint)) == 0 && value != 0;
+        }
 
         internal static List<ApplicationCaptureTarget> Windows()
         {
@@ -61,7 +77,7 @@ namespace LiveTranslate
             uint process;
             NativeRect rect;
             Point origin = Point.Empty;
-            if (target == null || !IsWindow(target.Handle) || IsIconic(target.Handle) ||
+            if (target == null || !IsWindow(target.Handle) || !IsWindowVisible(target.Handle) || IsIconic(target.Handle) || Cloaked(target.Handle) ||
                 GetWindowThreadProcessId(target.Handle, out process) == 0 || process != target.ProcessId ||
                 !GetClientRect(target.Handle, out rect) || !ClientToScreen(target.Handle, ref origin)) return Rectangle.Empty;
             int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
@@ -70,6 +86,42 @@ namespace LiveTranslate
 
         internal static bool IsForeground(ApplicationCaptureTarget target)
         { return target != null && GetForegroundWindow() == target.Handle; }
+
+        // Check only the selected client's physical rectangle. Another foreground
+        // app on a different monitor is valid; anything covering this client is
+        // not. Never activate, move, hide, or modify a queried application.
+        internal static bool Unobscured(ApplicationCaptureTarget target, Rectangle bounds)
+        {
+            if (bounds.Width < 1 || bounds.Height < 1 || Bounds(target) != bounds) return false;
+            uint own = (uint)Process.GetCurrentProcess().Id;
+            var seen = new HashSet<IntPtr>();
+            IntPtr window = GetTopWindow(IntPtr.Zero);
+            while (window != IntPtr.Zero && window != target.Handle && seen.Count < 4096)
+            {
+                if (!seen.Add(window)) return false;
+                if (IsWindowVisible(window) && !IsIconic(window) && !Cloaked(window))
+                {
+                    uint process, key, flags;
+                    byte alpha;
+                    bool ownSource = GetWindowThreadProcessId(window, out process) != 0 && process == own
+                        && GetMarker(window, "LiveTranslate.SourceCaption") != IntPtr.Zero;
+                    bool transparent = GetLayeredWindowAttributes(window, out key, out alpha, out flags)
+                        && (flags & 2) != 0 && alpha == 0;
+                    if (!ownSource && !transparent)
+                    {
+                        NativeRect rect;
+                        if (!GetWindowRect(window, out rect))
+                        {
+                            if (IsWindow(window)) return false;
+                        }
+                        else if (rect.Right > bounds.Left && rect.Left < bounds.Right
+                            && rect.Bottom > bounds.Top && rect.Top < bounds.Bottom) return false;
+                    }
+                }
+                window = GetWindow(window, 2); // GW_HWNDNEXT: stop before the selected application.
+            }
+            return window == target.Handle && Bounds(target) == bounds;
+        }
     }
 
     internal sealed class CapturePreviewWindow : Form
@@ -99,6 +151,9 @@ namespace LiveTranslate
         private ApplicationCaptureTarget captureApplication;
         private Form capturePreview;
         private int capturePreviewRequest;
+        private Rectangle observedApplicationBounds;
+        private bool applicationOverlaySuppressed, applicationOverlayRefreshPending;
+        private readonly Timer applicationGeometryTimer = new Timer { Interval = 200 };
         private readonly Dictionary<string, string> lastCaptureErrors = new Dictionary<string, string>();
 
         private void ReportCaptureError(string channel, string message)
@@ -111,9 +166,15 @@ namespace LiveTranslate
             SetStatus(message);
         }
 
-        private void ClearCaptureError(string channel)
+        private void ClearCaptureError(string channel, string recoveredStatus = null)
         {
+            string previous;
+            bool ownsStatus = recoveredStatus != null && status != null &&
+                lastCaptureErrors.TryGetValue(channel, out previous) && status.Text == previous;
             lastCaptureErrors.Remove(channel);
+            // A real sample can recover after an automatic retry. Replace only
+            // that channel's old error, never a newer export/setup/user status.
+            if (ownsStatus) SetStatus(recoveredStatus);
         }
 
         private void InvalidateCapturePreview()
@@ -126,23 +187,34 @@ namespace LiveTranslate
         {
             InvalidateCapturePreview();
             captureApplication = target;
+            observedApplicationBounds = ApplicationCapture.Bounds(target);
+            applicationOverlaySuppressed = applicationOverlayRefreshPending = false;
             selectedRegion = null;
             targetDisplay = null;
             UpdateRegionLabel();
             CancelReadOnce();
             ReconfigureScreen();
-            SetStatus("Capturing only the selected application. Keep it restored and rendering. Preview captured view to verify the source.");
+            SetStatus(target.VisiblePixels ?
+                "Visible application selected. Keep its whole window visible and uncovered. Minimize this dashboard while watching; Read once briefly clears LiveTranslate windows." :
+                "Capturing only the selected application. Keep it restored and rendering. If a browser cannot provide a frame, choose Visible application (browsers).");
         }
 
         private void AddApplicationCaptureItems(ContextMenuStrip menu)
         {
-            ToolStripMenuItem applications = new ToolStripMenuItem("Application window (single monitor)");
+            AddApplicationMode(menu, false, "Application window (single monitor)");
+            AddApplicationMode(menu, true, "Visible application (browsers)");
+            menu.Items.Add("Preview captured view…", null, delegate { QueueCaptureTarget(RequestCapturePreview); });
+        }
+
+        private void AddApplicationMode(ContextMenuStrip menu, bool visiblePixels, string label)
+        {
+            ToolStripMenuItem applications = new ToolStripMenuItem(label);
             foreach (ApplicationCaptureTarget target in ApplicationCapture.Windows())
             {
-                ApplicationCaptureTarget chosen = target;
+                ApplicationCaptureTarget chosen = new ApplicationCaptureTarget(target.Handle, target.ProcessId, target.Title, visiblePixels);
                 ToolStripMenuItem item = new ToolStripMenuItem(target.Title, null,
                     delegate { QueueCaptureTarget(delegate { SelectApplication(chosen); }); });
-                item.Checked = captureApplication != null && captureApplication.Handle == target.Handle && captureApplication.ProcessId == target.ProcessId;
+                item.Checked = captureApplication != null && captureApplication.Handle == target.Handle && captureApplication.ProcessId == target.ProcessId && captureApplication.VisiblePixels == visiblePixels;
                 applications.DropDownItems.Add(item);
             }
             if (applications.DropDownItems.Count == 0)
@@ -151,7 +223,95 @@ namespace LiveTranslate
             applications.DropDown.BackColor = menu.BackColor;
             applications.DropDown.ForeColor = menu.ForeColor;
             menu.Items.Add(applications);
-            menu.Items.Add("Preview captured view…", null, delegate { QueueCaptureTarget(RequestCapturePreview); });
+        }
+
+        private void CheckApplicationGeometry(object sender, EventArgs args)
+        {
+            ObserveApplicationOverlay(true);
+        }
+
+        // Message handling may retire stale source windows, but only the timer
+        // may restart watching. Changing its session from inside HandleMessage
+        // could let the already-accepted event paint after it was superseded.
+        private bool ApplicationOverlayReady()
+        {
+            // A matching frame may finish translation during another sample.
+            // Keep it queued in the paused layer; discarding it here would let
+            // the watcher's unchanged-frame deduplication leave labels blank.
+            // The lease physically hides source HWNDs and validates visibility
+            // again after restoring app windows, before showing queued labels.
+            return captureApplication == null || sampleToken != 0 || ObserveApplicationOverlay(false);
+        }
+
+        private bool ObserveApplicationOverlay(bool mayRestart)
+        {
+            if (closing || captureApplication == null) return false;
+            // A manual capture briefly makes app windows transparent. That is
+            // a sampling lease, not the user uncovering the source; restarting
+            // a watcher in the middle of it would invalidate the capture.
+            if (sampleToken != 0) return false;
+            Rectangle current = ApplicationCapture.Bounds(captureApplication);
+            if (current != observedApplicationBounds)
+            {
+                observedApplicationBounds = current;
+                ClearOverlayChannel("screen");
+                UpdateRegionLabel();
+            }
+            bool ready = ApplicationCapture.Unobscured(captureApplication, current);
+            if (!ready)
+            {
+                // A manual sample deliberately restores the dashboard before
+                // translation finishes. Preserve its transcript/preview and VR
+                // caption; only position-anchored desktop labels are unsafe.
+                if (!applicationOverlaySuppressed || screenCaptions.VisibleBounds.Length > 0)
+                    screenCaptions.Clear();
+                applicationOverlaySuppressed = true;
+                applicationOverlayRefreshPending = false;
+                return false;
+            }
+            if (applicationOverlaySuppressed)
+            {
+                applicationOverlaySuppressed = false;
+                applicationOverlayRefreshPending = true;
+            }
+            if (applicationOverlayRefreshPending)
+            {
+                if (!screenWanted)
+                {
+                    // Watching remains off; do not resurrect a stored one-shot.
+                    // A new explicit read may still present this fresh frame.
+                    applicationOverlayRefreshPending = false;
+                }
+                else if (mayRestart)
+                {
+                    applicationOverlayRefreshPending = false;
+                    ReconfigureScreen();
+                    return false;
+                }
+            }
+            return !applicationOverlayRefreshPending;
+        }
+
+        private bool CurrentCaptureGeometry(Dictionary<string, object> message)
+        {
+            if (captureApplication == null) return true;
+            // Retire the old viewport before presenting a fast fresh frame.
+            // Otherwise the next timer tick could erase it, and an unchanged
+            // watcher frame would be deduplicated rather than repainting it.
+            ObserveApplicationOverlay(false);
+            object raw;
+            var bounds = message.TryGetValue("capture_bounds", out raw) ? raw as Dictionary<string, object> : null;
+            // Older background-reader fixtures/messages have no geometry ticket.
+            // The explicit visible reader always requires the new ticket.
+            if (bounds == null) return !captureApplication.VisiblePixels;
+            try
+            {
+                Rectangle sampled = new Rectangle(Convert.ToInt32(bounds["left"]), Convert.ToInt32(bounds["top"]),
+                    Convert.ToInt32(bounds["width"]), Convert.ToInt32(bounds["height"]));
+                Rectangle current = ApplicationCapture.Bounds(captureApplication);
+                return !sampled.IsEmpty && sampled.Width > 0 && sampled.Height > 0 && current == sampled;
+            }
+            catch (Exception) { return false; }
         }
 
         private void RequestCapturePreview()
@@ -172,6 +332,12 @@ namespace LiveTranslate
             // a preview of the newly selected application/display.
             if (capturePreviewRequest == 0 || requestId != capturePreviewRequest) return;
             capturePreviewRequest = 0;
+            if (Value(message, "type") == "screen_preview" && !CurrentCaptureGeometry(message))
+            {
+                ClearOverlayChannel("screen");
+                SetStatus("The selected application moved or became unavailable while reading. Reopen the preview to capture its current position.");
+                return;
+            }
             if (Value(message, "type") == "screen_preview") ShowCapturePreview(message);
             else SetStatus("Capture preview failed: " + Value(message, "message"));
         }
@@ -204,7 +370,8 @@ namespace LiveTranslate
                 tabs.TabPages.Add(imageTab); tabs.TabPages.Add(detailTab);
                 Label explanation = new Label { Dock = DockStyle.Bottom, Height = 128, Padding = new Padding(14), ForeColor = muted,
                     Text = "This is the image supplied to screen recognition (" + Value(message, "width") + " × " + Value(message, "height") + ").\n" +
-                    (Value(message, "source") == "application" ? "Only the selected application is captured. Keep it restored and rendering. This is its PC view, not a direct headset feed." :
+                    (Value(message, "source") == "visible application" ? "Only the selected application's visible client area is sampled. Keep its entire window visible and uncovered. This is its PC view, not a direct headset feed." :
+                    Value(message, "source") == "application" ? "Only the selected application is captured. Keep it restored and rendering. This is its PC view, not a direct headset feed." :
                     "Manual capture briefly clears overlapping LiveTranslate windows. Watching keeps the dashboard visible; minimize it or choose Application window if it covers the text.") +
                     "\nOne frame only; reopen to refresh. Recognition details shows unverified OCR. No screenshot is saved." };
                 preview.Controls.Add(tabs);

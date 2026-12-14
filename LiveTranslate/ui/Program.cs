@@ -13,8 +13,8 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Live Translate")]
 [assembly: System.Reflection.AssemblyProduct("Live Translate")]
 [assembly: System.Reflection.AssemblyDescription("Private live audio, screen, and text translation into English")]
-[assembly: System.Reflection.AssemblyVersion("0.8.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.8.1.0")]
+[assembly: System.Reflection.AssemblyVersion("0.8.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.8.2.0")]
 namespace LiveTranslate
 {
     internal static class Program
@@ -211,6 +211,8 @@ namespace LiveTranslate
                 readinessTimer.Interval = 10000;
                 readinessTimer.Tick += CheckForScreenSetup;
                 readinessTimer.Start();
+                applicationGeometryTimer.Tick += CheckApplicationGeometry;
+                applicationGeometryTimer.Start();
             };
             FormClosing += OnClosing;
         }
@@ -555,7 +557,10 @@ namespace LiveTranslate
             Dictionary<string, object> region = !selectedRegion.HasValue && targetDisplay == null ? Dict("monitor", "primary") :
                 Dict("left", r.Left, "top", r.Top, "width", r.Width, "height", r.Height);
             if (captureApplication != null)
+            {
                 region = Dict("window", captureApplication.Handle.ToInt64(), "process", (long)captureApplication.ProcessId);
+                if (captureApplication.VisiblePixels) region["visible"] = true;
+            }
             else if (!selectedRegion.HasValue && targetDisplay != null)
                 region["full_display"] = true;
             // The backend also enumerates source-caption windows on this GUI thread.
@@ -782,7 +787,7 @@ namespace LiveTranslate
         {
             if (captureApplication != null)
             {
-                regionLabel.Text = "Application · " + captureApplication.Title + (CaptureBounds().IsEmpty ? " (restore window)" : "");
+                regionLabel.Text = (captureApplication.VisiblePixels ? "Visible application · " : "Application · ") + captureApplication.Title + (CaptureBounds().IsEmpty ? " (restore window)" : "");
                 return;
             }
             if (CaptureBounds().IsEmpty)
@@ -1082,7 +1087,10 @@ namespace LiveTranslate
             else if (type == "capture_state")
             {
                 string state = Value(message, "state"), info = Value(message, "message");
-                if (state == "active" && Flag(message, "sampled")) ClearCaptureError(channel);
+                if (channel == "screen" && Flag(message, "sampled") && !CurrentCaptureGeometry(message))
+                { ClearOverlayChannel("screen"); return; }
+                if (state == "active" && Flag(message, "sampled"))
+                    ClearCaptureError(channel, channel == "screen" ? (info != "" ? info : "Screen capture resumed.") : null);
                 if (channel == "audio")
                 {
                     audioStateLabel.Text = info != "" ? info : state == "active" ? "Listening. English captions follow each phrase." : state == "starting" ? "Opening audio device / loading model..." : "Audio is off.";
@@ -1123,7 +1131,14 @@ namespace LiveTranslate
             }
             else if (type == "audio" || type == "screen" || type == "screen_once" || type == "result")
             {
-                if (type != "result") ClearCaptureError(channel);
+                if ((type == "screen" || type == "screen_once") && !CurrentCaptureGeometry(message))
+                {
+                    ClearOverlayChannel("screen");
+                    if (type == "screen_once") { oneShotPending = false; UpdateControls(); }
+                    SetStatus("The selected application moved while reading. Waiting for a fresh frame at its current position.");
+                    return;
+                }
+                if (type != "result") ClearCaptureError(channel, type == "screen" ? "Screen capture resumed." : null);
                 string audioSource = Value(message, "source");
                 string label = type == "audio" ? (audioSource == "microphone" ? "MICROPHONE" : audioSource == "pc" ? "COMPUTER AUDIO" : "AUDIO")
                     : type == "screen" || type == "screen_once" ? "SCREEN" : "TEXT";
@@ -1139,6 +1154,9 @@ namespace LiveTranslate
                 bool drivesScreenOverlay = type == "screen" || (type == "screen_once" && !screenWanted);
                 if (language != "")
                     label += " / " + (type == "audio" && language == "zh" ? "Chinese" : ProfileName(language));
+                string transcriptLabel = label;
+                if (type == "screen" || type == "screen_once")
+                    transcriptLabel = "SCREEN (" + (type == "screen" ? "automatic" : "Read once") + ")" + label.Substring("SCREEN".Length);
                 if (!ignored)
                 {
                     bool screen = type == "screen" || type == "screen_once";
@@ -1148,8 +1166,13 @@ namespace LiveTranslate
                             PresentVrCaption(type == "result" ? "text" : type, Value(message, "text"), Value(message, "original"), label);
                         if (type == "audio") SpeakTranslation(Value(message, "text"));
                         if (drivesScreenOverlay)
-                            screenCaptions.Present(Items(message, "regions"), Value(message, "text"), CaptureBounds(),
-                                type == "screen_once" && !screenWanted, overlayToggle.Checked);
+                        {
+                            if (ApplicationOverlayReady())
+                                screenCaptions.Present(Items(message, "regions"), Value(message, "text"), CaptureBounds(),
+                                    type == "screen_once" && !screenWanted, overlayToggle.Checked);
+                            else
+                                screenCaptions.Clear();
+                        }
                         else if (type == "audio" && overlayToggle.Checked)
                             captionOverlay.PresentSpeech(Value(message, "text"), CaptureBounds());
                     }
@@ -1157,7 +1180,7 @@ namespace LiveTranslate
                     {
                         // Present immediately even when the transcript is long and Rich Edit must scroll.
                         if (!screen || !Flag(message, "layout_only"))
-                            AddCaption(label, Value(message, "text"), Value(message, "original"));
+                            AddCaption(transcriptLabel, Value(message, "text"), Value(message, "original"));
                     }
                 }
                 else if (type == "result")
@@ -1766,6 +1789,8 @@ namespace LiveTranslate
             CloseVrCaptions();
             readinessTimer.Stop();
             readinessTimer.Dispose();
+            applicationGeometryTimer.Stop();
+            applicationGeometryTimer.Dispose();
             CloseWorker();
             voiceTimer.Dispose();
             captionOverlay.Dispose();
@@ -1788,6 +1813,9 @@ namespace LiveTranslate
 
         public RegionPicker()
         {
+            Text = "Select capture area · LiveTranslate";
+            AccessibleName = "Select capture area";
+            AccessibleDescription = "Drag around the text to capture. Press Escape or right-click to cancel.";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Bounds = SystemInformation.VirtualScreen;
