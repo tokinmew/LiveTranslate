@@ -42,7 +42,7 @@ internal static class CheckReleaseHistory
                     Require(notes.Text.Contains(change), "Release notes did not refresh for " + item.Version);
                 previous = version;
             }
-            Require(unique.Count == 23 && versions.Text == "0.1", "Incomplete archived release history");
+            Require(unique.Count == 25 && versions.Text == "0.1", "Incomplete archived release history");
             Require(SystemInformation.HighContrast || (window.BackColor.GetBrightness() < .2F && notes.BackColor.GetBrightness() < .2F),
                 "Changelog and read-only notes must use the dark application theme");
             window.ClientSize = new Size(355, 290);
@@ -50,7 +50,7 @@ internal static class CheckReleaseHistory
             Require(notes.Visible && notes.ClientSize.Height > 40 && notes.ScrollBars == ScrollBars.Vertical,
                 "Release notes must remain readable in a small window");
             Require(window.CancelButton != null, "Escape must dismiss changelog");
-            Console.WriteLine("PASS: All 23 release notes from 0.8.2 to 0.1 open offline; ordering, keyboard access, text selection, dark theme and compact layout passed.");
+            Console.WriteLine("PASS: All 25 release notes from 0.8.4 to 0.1 open offline; ordering, keyboard access, text selection, dark theme and compact layout passed.");
         }
     }
 }

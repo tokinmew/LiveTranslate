@@ -82,6 +82,9 @@ namespace LiveTranslate
             {
                 if (window.IsDisposed || window.InvokeRequired || !window.Visible ||
                     window.WindowState == FormWindowState.Minimized || !window.Bounds.IntersectsWith(target)) continue;
+                // Windows already leaves this window out of the capture; making
+                // it transparent as well would only flash the dashboard.
+                if (ExcludedFromCapture(window)) continue;
                 if (!SetSampleProperty(window.Handle, ManualSampleHidden, new IntPtr(1)))
                     throw new InvalidOperationException("The dashboard could not prepare a clean manual capture.");
                 manualSampleWindows.Add(new KeyValuePair<Form, double>(window, window.Opacity));

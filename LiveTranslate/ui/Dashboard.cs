@@ -263,6 +263,8 @@ namespace LiveTranslate
             setupProfile.Enabled = !setup && !profileBusy;
             setupAll.Enabled = !setup && !profileBusy && !capture;
             moreWrittenLanguages.Enabled = !setup && !profileBusy && runtimeReady;
+            if (sceneReaderButton != null) sceneReaderButton.Enabled = !setup && !profileBusy && runtimeReady;
+            UpdateCaptureExclusion();
             modelActionHint.Text = capture ? "Pause screen and audio capture to change the starter or speech models." : "";
             setupComponents.Enabled = !setup && !profileBusy && !capture;
             foreach (Button button in modelButtons)
@@ -359,7 +361,9 @@ namespace LiveTranslate
 
         private string[] ScreenSettingsValues()
         {
-            return new[] { ocrLanguage.Text.Trim(), tesseractPath.Text.Trim(), SelectedCode(customTextSource) };
+            return new[] { ocrLanguage.Text.Trim(), tesseractPath.Text.Trim(), SelectedCode(customTextSource),
+                hanDefaultChoice == null ? "" : SelectedCode(hanDefaultChoice),
+                readBehindOption == null ? "" : readBehindOption.Checked.ToString() };
         }
 
         private void RememberProcessingSettings()
@@ -432,12 +436,12 @@ namespace LiveTranslate
                 Dock = DockStyle.Top,
                 ColumnCount = 2,
                 RowCount = 13,
-                Height = 448,
+                Height = 511,
                 Margin = new Padding(0)
             };
             controls.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 159));
             controls.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            foreach (int height in new[] { 25, 35, 35, 35, 35, 39, 29, 35, 35, 39, 50, 25, 31 })
+            foreach (int height in new[] { 25, 35, 35, 35, 35, 39, 29, 35, 35, 39, 35, 40, 94 })
                 controls.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
             SettingSection(controls, 0, "Speech input");
             SettingSection(controls, 6, "Text and screen");
@@ -536,11 +540,10 @@ namespace LiveTranslate
                 ForeColor = ink, AutoSize = true, Dock = DockStyle.Left
             };
             keepMainOnTop.CheckedChanged += delegate { TopMost = keepMainOnTop.Checked; };
-            AddSetting(controls, 12, "Window", keepMainOnTop);
-            Label tip = Note("Auto-detect watches Chinese, Korean and Japanese on screen. For other scripts, choose the source language on the dashboard.", muted);
-            tip.Font = new Font("Segoe UI", 9F);
-            controls.Controls.Add(tip, 0, 10);
-            controls.SetColumnSpan(tip, 2);
+            AddSetting(controls, 12, "Window", BuildWindowOptions(keepMainOnTop));
+            // Chinese and Japanese share kanji. Under Auto, a sign with no kana
+            // beside it needs this hint; an explicit language never does.
+            AddSetting(controls, 10, "Kanji-only text (Auto)", BuildHanDefaultChoice());
             TableLayoutPanel fileControls = Rows(42, 65, 65, 43, 56, 56, 29, 0);
             setupComponents = MakeButton("Install / repair components", delegate
             {
@@ -583,19 +586,15 @@ namespace LiveTranslate
             }, false);
             modelButtons.Add(import);
             fileControls.Controls.Add(ModelSetting("Local text pack", "Use a compatible language file you already have.", import), 0, 4);
-            Button screenFiles = MakeButton("OCR settings", delegate
-            {
-                settingsTabs.SelectedIndex = 0;
-                tesseractPath.Focus();
-            }, false);
-            fileControls.Controls.Add(ModelSetting("Screen recognition", "Choose your own OCR installation in Audio and screen.", screenFiles), 0, 5);
+            sceneReaderButton = MakeButton("Install text reader…", InstallSceneReader, false);
+            fileControls.Controls.Add(ModelSetting("Photo and game text reader", "Recommended, 31 MiB: finds and reads signs, photos, game and VR text in Chinese, Japanese and Korean.", sceneReaderButton), 0, 5);
             modelActionHint = Note("", accent);
             modelActionHint.Font = new Font(Font.FontFamily, 9F);
             fileControls.Controls.Add(modelActionHint, 0, 6);
             packSummary = Note("Set up the starter languages or add an optional model for more inputs.", muted);
             packSummary.Font = new Font("Segoe UI", 9F);
             fileControls.Controls.Add(packSummary, 0, 7);
-            AddSettingsBody(processing, "Recognition", "Choose a speech model and tune recognition. Select Other language on the dashboard to edit language codes.", controls, 448);
+            AddSettingsBody(processing, "Recognition", "Choose a speech model and tune recognition. Select Other language on the dashboard to edit language codes.", controls, 511);
             AddSettingsBody(files, "Language files", "Install a starter set, add an optional model or import a file from your computer.", fileControls, 440);
             TableLayoutPanel footer = Columns(0, 111);
             footer.Padding = new Padding(5, 6, 2, 2);

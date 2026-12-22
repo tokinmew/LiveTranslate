@@ -118,7 +118,7 @@ class WordAnchorTests(unittest.TestCase):
                 patch("worker.ScreenEngine", FakeScreen), patch.dict("sys.modules", {"glyph_cover": covers}):
             worker = Worker(Path(root), send)
             try:
-                with patch.object(worker.screen, "recognize", side_effect=lambda *args: next(frames, ""), create=True), \
+                with patch.object(worker.screen, "recognize", side_effect=lambda *args, **options: next(frames, ""), create=True), \
                         patch.object(worker.text, "translate", wraps=worker.text.translate) as translate:
                     worker.start_screen({"source": "ja", "interval": 0.5})
                     self.assertTrue(done.wait(5))

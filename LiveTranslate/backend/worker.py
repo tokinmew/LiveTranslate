@@ -54,6 +54,8 @@ class _ScreenRequest:
     available_sources: frozenset | None = None
     stop: threading.Event = field(default_factory=threading.Event)
     tracked_boxes: tuple = ()
+    han_default: str = ""          # "", "ja", "zh" or "zt": what unmarked Han-only text is under Auto
+    han_seen: tuple = ("", 0.0)    # last phonetic evidence in this session: (language, monotonic time)
 
 
 class _Cancelled(Exception):
@@ -310,6 +312,8 @@ class Worker:
                                     "ocr_languages": sorted(CHECKED_OCR_CODES), "speech_models": ["base"],
                                     "local_import_allowed": True},
                 "multilingual_text_ready": multilingual,
+                "scene_reader": (self.screen.scene_reader_status() if hasattr(self.screen, "scene_reader_status")
+                                 else {"installed": False, "enabled": False, "error": ""}),
                 "reply_targets": REPLY_TARGETS,
                 "profiles": rows}
 
@@ -448,9 +452,12 @@ class Worker:
                 available = PRIORITY
             if not available:
                 raise ValueError("Install a Chinese, Korean or Japanese text model before starting screen captions.")
+        han_default = item.get("han_default", "")
+        if han_default not in ("", "ja", "zh", "zt"):
+            raise ValueError("The Han-only text preference must be Japanese, Simplified Chinese, Traditional Chinese or empty.")
         return _ScreenRequest(item.get("_ticket", self._ticket(channel)), str(item.get("session_id", "")),
                               item.get("id"), region, source, language, executable, interval, channel,
-                              tuple(dict.fromkeys(excluded)), available)
+                              tuple(dict.fromkeys(excluded)), available, han_default=han_default)
 
     def _screen_current_request(self, request):
         return not self.closing.is_set() and not request.stop.is_set() and request.ticket == self._ticket(request.channel)
@@ -475,8 +482,9 @@ class Worker:
                 original = watch(request.region, request.language, request.executable, request.source,
                                  request.tracked_boxes, **options)
             else:
-                if request.source not in PRIORITY and request.source != "auto":
-                    options["source"] = request.source
+                # Watch and Preview already pass the selected profile. A one-shot
+                # read must use the same recognition route and cache identity.
+                options["source"] = request.source
                 manual = getattr(self.screen, "manual_capture", None)
                 with manual() if manual is not None else nullcontext():
                     original = self.screen.recognize(request.region, request.language, request.executable, **options)
@@ -486,23 +494,64 @@ class Worker:
             raise _Cancelled()
         return original
 
+    HAN_CONTEXT_SECONDS = 180
+
+    def _han_language(self, value, frame_languages, request):
+        """Route Han-only text that has no kana, Hangul or Bopomofo of its own.
+
+        Chinese and Japanese share these characters, so a sign such as
+        歌舞伎町一番街 carries no script evidence. Prefer, in order: kana in
+        the same frame; kana seen recently in this watch; the user's stated
+        preference. Characters that exist only in Simplified Chinese still
+        win over a Japanese preference. With no context at all the previous
+        detector decides, exactly as before.
+        """
+        preferred = ""
+        if request is not None:
+            # Typed text keeps the detector. On a screen, a frame whose only
+            # phonetic script is kana is Japanese; a mixed frame proves nothing.
+            seen, when = request.han_seen
+            if frame_languages == {"ja"}:
+                preferred = "ja"
+            elif not frame_languages and seen == "ja" and time.monotonic() - when <= self.HAN_CONTEXT_SECONDS:
+                preferred = "ja"
+            else:
+                preferred = request.han_default
+        with self.text_lock:
+            if not preferred:
+                return self.text.caption_han_language(value)
+            try:
+                written = self.text._chinese_script("".join(c for c in value if script(c) == "han"))
+            except (RuntimeError, ValueError):
+                written = ""
+            if preferred == "ja":
+                return "zh" if written == "zh" else "ja"
+            return written or preferred
+
     def _translate_segments(self, segments, source, request=None, cache=None, placements=(), quality_korean=True,
-                            glyph_covers=None):
+                            glyph_covers=None, region_details=None):
         """Translate only approved source segments, grouped by model and kept in display order."""
         results = {}
         by_language = {}
+        cache_keys = {}
+        frame_languages = {hint for hint, _ in segments if hint in PRIORITY}
+        if request is not None and frame_languages:
+            # Remember the latest unambiguous phonetic evidence; other scripts clear it.
+            request.han_seen = ("ja" if frame_languages == {"ja"} else "", time.monotonic())
         for key in dict.fromkeys(segments):
             self._check_translation_request(request)
-            if cache is not None and key in cache:
-                # Geometry and color-only updates do not need a model. They
-                # can render even while another channel holds the text lock.
-                cache.move_to_end(key)
-                results[key] = cache[key]
-                continue
             language, value = key
             if language == "han":
-                with self.text_lock:
-                    language = self.text.caption_han_language(value)
+                language = self._han_language(value, frame_languages, request)
+            # The same Han-only label can be routed differently once context
+            # appears, so its cached wording is kept per chosen language.
+            cache_key = cache_keys[key] = key if key[0] != "han" else (key, language)
+            if cache is not None and cache_key in cache:
+                # Geometry and color-only updates do not need a model. They
+                # can render even while another channel holds the text lock.
+                cache.move_to_end(cache_key)
+                results[key] = cache[cache_key]
+                continue
             if request and request.available_sources is not None and language not in request.available_sources:
                 results[key] = {"text": "", "language": language}
                 continue
@@ -530,7 +579,7 @@ class Worker:
                 self._check_translation_request(request)
                 results[key] = result
                 if cache is not None and len(key[1]) <= 2048 and len(result["text"]) <= 4096:
-                    cache[key] = result
+                    cache[cache_keys[key]] = result
                     if len(cache) > 512:
                         cache.popitem(last=False)
         visible = []
@@ -553,8 +602,16 @@ class Worker:
             for key, box in placements:
                 if box and key in approved:
                     left, top, right, bottom = box
-                    regions.append({"text": results[key]["text"].strip(), "original": key[1],
-                                    "left": left, "top": top, "width": right-left, "height": bottom-top})
+                    region = {"text": results[key]["text"].strip(), "original": key[1],
+                              "left": left, "top": top, "width": right-left, "height": bottom-top}
+                    detail = region_details.get(tuple(box)) if region_details else None
+                    if detail:
+                        # Optional hints for the renderer; absent means upright horizontal text.
+                        if detail.get("vertical"):
+                            region["vertical"] = True
+                        if detail.get("angle"):
+                            region["angle"] = detail["angle"]
+                    regions.append(region)
             if regions:
                 if glyph_covers:
                     from glyph_cover import attach_covers
@@ -584,7 +641,8 @@ class Worker:
         placements = self._screen_layout(original, source, self._accepts_source_line)
         segments = tuple(dict.fromkeys(key for key, _ in placements))
         filtered, result = self._translate_segments(segments, source, request, placements=placements,
-                                                    glyph_covers=getattr(original, "glyph_covers", None))
+                                                    glyph_covers=getattr(original, "glyph_covers", None),
+                                                    region_details=getattr(original, "region_details", None))
         result.update(self._capture_metadata(original))
         return filtered, result
 
@@ -734,6 +792,7 @@ class Worker:
                 last_held = set()
                 last_result = {}
                 displayed = False
+                first_sample = True
                 last_scan_status = None
                 cache = OrderedDict()
                 while self._screen_current_request(request):
@@ -745,10 +804,11 @@ class Worker:
                     placements, held = tracker.placements(self._screen_layout(original, request.source, self._accepts_source_line), samples)
                     segments = tuple(dict.fromkeys(key for key, _ in placements))
                     covers = getattr(original, "glyph_covers", None)
-                    if (placements != last_placements or (placements and covers != last_covers)
+                    if (first_sample or placements != last_placements or (placements and covers != last_covers)
                             or held.keys() != last_held or capture_metadata != last_capture_metadata):
                         filtered, result = self._translate_segments(segments, request.source, request, cache, placements,
-                                                                    glyph_covers=covers)
+                                                                    glyph_covers=covers,
+                                                                    region_details=getattr(original, "region_details", None))
                         result.update(capture_metadata)
                         tracker.accept(placements, result, samples, held)
                         if result["text"]:
@@ -757,7 +817,9 @@ class Worker:
                                 self._screen_event(request, {"type": "screen", "original": filtered,
                                                     "layout_only": not fresh_caption, **result})
                             displayed = True
-                        elif displayed:
+                        elif displayed or first_sample:
+                            # A resumed watch can inherit a one-shot caption
+                            # without having displayed a watch frame of its own.
                             self._screen_event(request, {"type": "screen_clear"})
                             displayed = False
                         last = segments
@@ -770,6 +832,7 @@ class Worker:
                         tracker.accept(placements, last_result, samples, held)
                         if displayed:
                             caption_history.observe(last, last_result.get("text", ""), time.monotonic())
+                    first_sample = False
                     scan_status = ("Text recognized and translated." if displayed else
                                    "Text recognized, but no translation accepted. Check the selected language and language files." if placements else
                                    "Scanning. No supported foreign text confirmed. Preview captured view to check the source and text size.")
@@ -778,6 +841,9 @@ class Worker:
                     if not displayed and covered > 0:
                         scan_status = ("No confirmed foreign text. LiveTranslate covers " + str(round(covered)) +
                                        "% of this capture; minimize the dashboard or choose Application window.")
+                        if isinstance(capture_info, dict) and capture_info.get("cut_by_overlay"):
+                            scan_status = ("Text beside the LiveTranslate window was skipped because part of it is hidden. "
+                                           "Move or minimize the dashboard, or choose Application window.")
                     scan_identity = (scan_status, capture_metadata)
                     if scan_identity != last_scan_status:
                         self._screen_event(request, {"type": "capture_state", "state": "active", "sampled": True,

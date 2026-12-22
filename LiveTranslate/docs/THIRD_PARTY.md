@@ -16,6 +16,8 @@ Live Translate includes a custom Windows UI, Python integration, setup scripts a
 | MSS and Pillow | Screen capture and image handling | https://github.com/BoboTiG/python-mss and https://python-pillow.org/ |
 | Tesseract, Leptonica, tesserocr and pytesseract | OCR library and optional executable integration | https://pypi.org/project/tesserocr/ and https://github.com/madmaze/pytesseract |
 | tessdata_fast | OCR recognition weights | https://github.com/tesseract-ocr/tessdata_fast |
+| PP-OCRv6 small detection and recognition models (optional) | Photo, game and VR text reader, run with ONNX Runtime | https://github.com/PaddlePaddle/PaddleOCR and https://github.com/RapidAI/RapidOCR (both Apache-2.0); files taken from the pinned rapidocr 3.10.1 wheel on https://pypi.org/project/rapidocr/3.10.1/ |
+| ONNX Runtime | Runs the optional reader and speech models | https://github.com/microsoft/onnxruntime |
 
 Check the license included with each model before redistributing downloaded weights.
 

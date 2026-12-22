@@ -13,8 +13,8 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("Live Translate")]
 [assembly: System.Reflection.AssemblyProduct("Live Translate")]
 [assembly: System.Reflection.AssemblyDescription("Private live audio, screen, and text translation into English")]
-[assembly: System.Reflection.AssemblyVersion("0.8.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.8.2.0")]
+[assembly: System.Reflection.AssemblyVersion("0.8.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.8.4.0")]
 namespace LiveTranslate
 {
     internal static class Program
@@ -50,6 +50,38 @@ namespace LiveTranslate
             string root = AppDomain.CurrentDomain.BaseDirectory;
             if (!LayoutMigration.EnsureOrganized(root) || !FirstRun.EnsureReady(root)) return;
             Application.Run(new MainForm());
+        }
+    }
+
+    // Manual reads temporarily own the screen channel. This state has no UI
+    // dependencies so cancellation/resume intent can be checked without HWNDs.
+    internal sealed class ScreenReadOwnership
+    {
+        internal bool Pending { get; private set; }
+        internal bool ResumeWatch { get; private set; }
+
+        internal void Begin(bool watching, bool armed)
+        {
+            ResumeWatch = watching || armed || (Pending && ResumeWatch);
+            Pending = true;
+        }
+
+        internal void SetWatchingIntent(bool armed)
+        {
+            if (Pending) ResumeWatch = armed;
+        }
+
+        internal bool Finish(bool armed)
+        {
+            bool resume = Pending && ResumeWatch && armed;
+            Cancel();
+            return resume;
+        }
+
+        internal void Cancel()
+        {
+            Pending = false;
+            ResumeWatch = false;
         }
     }
 
@@ -137,6 +169,8 @@ namespace LiveTranslate
         private int requestId;
         private bool closing, connected, profileBusy, applyingProfile, updatingDevices, updatingToggles, oneShotPending;
         private bool audioWanted, screenWanted, devicesReady;
+        private readonly ScreenReadOwnership manualScreenRead = new ScreenReadOwnership();
+        private string onceTargetDescription = "";
         // Watching is armed on launch, including when installation is still in progress.
         // Keep intent separate from whether a real worker session is actually running.
         private bool screenArmed = true, selectingArea, displayChangePending;
@@ -201,6 +235,7 @@ namespace LiveTranslate
             BuildNativeVrTab();
             BuildUi();
             LoadSpeechModelChoice();
+            LoadScreenReadingPreferences();
             ResumeLayout(true);
             Load += delegate { FitToDisplay(this); };
             ApplyProfile(false);
@@ -368,6 +403,7 @@ namespace LiveTranslate
             if (connected && !String.Equals(checkedOcrPath, tesseractPath.Text.Trim(), StringComparison.OrdinalIgnoreCase))
                 Send("status", null);
             if (screenChanged) CancelReadOnce();
+            ApplyScreenReadingSettings();
             SetStatus("Settings applied.");
             settingsForm.Hide();
             if (speechChanged && audioWanted)
@@ -391,6 +427,7 @@ namespace LiveTranslate
             if (updatingToggles)
                 return;
             screenArmed = screenToggle.Checked;
+            manualScreenRead.SetWatchingIntent(screenArmed);
             ClearCaptureError("screen");
             if (screenArmed)
             {
@@ -567,14 +604,17 @@ namespace LiveTranslate
             var exclusions = new List<long> { Handle.ToInt64(), settingsForm.Handle.ToInt64(), captionOverlay.CaptureWindowId };
             long vrHandle = VrCaptionHandle();
             if (vrHandle != 0) exclusions.Add(vrHandle);
-            return Dict("region", region, "ocr_language", source == "auto" ? "auto" : ocrLanguage.Text.Trim(),
+            var arguments = Dict("region", region, "ocr_language", source == "auto" ? "auto" : ocrLanguage.Text.Trim(),
                 "source", source, "vertical", source == "ja" && SelectedCode(japaneseDirection) == "vertical",
                 "interval", 0.5, "exclude_windows", exclusions, "tesseract_path", tesseractPath.Text.Trim(), "session_id", session);
+            // Only Auto has to guess the language of text written purely in kanji.
+            if (source == "auto" && hanDefault != "") arguments["han_default"] = hanDefault;
+            return arguments;
         }
 
         private void TryStartScreen()
         {
-            if (closing || selectingArea || !screenArmed || screenWanted || SetupRunning() || profileBusy)
+            if (closing || selectingArea || oneShotPending || manualScreenRead.Pending || !screenArmed || screenWanted || SetupRunning() || profileBusy)
                 return;
             if (!connected || !ScreenModelsReady())
             {
@@ -658,19 +698,37 @@ namespace LiveTranslate
                 SetStatus("Screen reading needs a display and installed language models.");
                 return;
             }
-            CancelReadOnce();
+            manualScreenRead.Begin(screenWanted, screenArmed);
+            CancelReadOnceRequest();
+            // Retire the automatic session before the manual request. A late
+            // pre-click frame must not replace this read or keep old signs up.
+            StopScreen();
             ClearCaptureError("screen_once");
             onceSession = NewSession();
             oneShotPending = true;
+            UpdateCaptureExclusion();
+            ShowCaptureCue();
+            onceTargetDescription = regionLabel.Text + " · " + ProfileName(ScreenProfile());
+            string reading = "Reading once from " + onceTargetDescription + ".";
+            if (manualScreenRead.ResumeWatch) reading += " Watching is paused for this read.";
+            screenStateLabel.Text = reading;
+            SetStatus(reading);
             UpdateControls();
             if (!Send("read_screen_once", ScreenArguments(onceSession)))
             {
-                oneShotPending = false;
-                UpdateControls();
+                string detail = status.Text;
+                FinishReadOnce("Read once could not start for " + ReadOnceTarget() + ". " + detail, false, true);
             }
         }
 
         private void CancelReadOnce()
+        {
+            manualScreenRead.Cancel();
+            onceTargetDescription = "";
+            CancelReadOnceRequest();
+        }
+
+        private void CancelReadOnceRequest()
         {
             InvalidateRequests("screen_once");
             onceSession = NewSession();
@@ -678,6 +736,27 @@ namespace LiveTranslate
             if (connected)
                 Send("cancel_read_screen_once", null);
             UpdateControls();
+        }
+
+        private string ReadOnceTarget()
+        {
+            return onceTargetDescription.Length != 0 ? onceTargetDescription
+                : regionLabel.Text + " · " + ProfileName(ScreenProfile());
+        }
+
+        private void FinishReadOnce(string outcome, bool resumeNow = true, bool diagnostic = false)
+        {
+            oneShotPending = false;
+            onceSession = NewSession();
+            InvalidateRequests("screen_once");
+            bool resume = manualScreenRead.Finish(screenArmed);
+            onceTargetDescription = "";
+            if (diagnostic) Append("SCREEN CHECK", outcome);
+            UpdateControls();
+            if (resume && resumeNow && !closing && connected) TryStartScreen();
+            if (resume && screenWanted) outcome += " Watching resumed for the selected target.";
+            else if (resume && screenArmed) outcome += " Watching remains armed for the selected target.";
+            SetStatus(outcome);
         }
 
         private void SelectRegion(object sender, EventArgs e)
@@ -781,26 +860,38 @@ namespace LiveTranslate
             UpdateRegionLabel();
             CancelReadOnce();
             ReconfigureScreen();
+            ShowCaptureCue();
         }
 
         private void UpdateRegionLabel()
         {
             if (captureApplication != null)
             {
-                regionLabel.Text = (captureApplication.VisiblePixels ? "Visible application · " : "Application · ") + captureApplication.Title + (CaptureBounds().IsEmpty ? " (restore window)" : "");
+                Rectangle bounds = CaptureBounds();
+                regionLabel.Text = (captureApplication.VisiblePixels ? "Visible application · " : "Application · ") + captureApplication.Title +
+                    (bounds.IsEmpty ? " (restore window)" : " · " + CaptureDisplays(bounds));
                 return;
             }
             if (CaptureBounds().IsEmpty)
                 regionLabel.Text = selectedRegion.HasValue ? "Selected area unavailable" : "Selected display unavailable";
             else if (selectedRegion.HasValue)
-                regionLabel.Text = String.Format("Area · {0} × {1}", selectedRegion.Value.Width, selectedRegion.Value.Height);
+                regionLabel.Text = String.Format("Fixed area · {0} · {1} × {2}", CaptureDisplays(selectedRegion.Value), selectedRegion.Value.Width, selectedRegion.Value.Height);
             else if (targetDisplay == null)
-                regionLabel.Text = "Primary display";
+                regionLabel.Text = "Primary display · " + CaptureDisplays(CaptureBounds());
             else
             {
                 Screen display = CaptureDisplay();
                 regionLabel.Text = display == null ? "No display" : "Display " + display.DeviceName.Replace(@"\\.\DISPLAY", "");
             }
+        }
+
+        private static string CaptureDisplays(Rectangle bounds)
+        {
+            var names = new List<string>();
+            foreach (Screen display in Screen.AllScreens)
+                if (display.Bounds.IntersectsWith(bounds))
+                    names.Add("Display " + display.DeviceName.Replace(@"\\.\DISPLAY", ""));
+            return names.Count > 0 ? String.Join(" + ", names.ToArray()) : "no display";
         }
 
         protected override void WndProc(ref Message m)
@@ -1014,9 +1105,11 @@ namespace LiveTranslate
                     audioLanguage.Text = draftSpeech;
                     ocrLanguage.Text = draftOcr;
                 }
+                HandleSceneReaderStatus(message);
                 packSummary.Text = languageMetadata.Count + " individual text packs. Multilingual text model "
                     + (Flag(message, "multilingual_text_ready") ? "ready." : "not installed.") + "\nSpeech models: "
-                    + (speechModels.Count == 0 ? "none" : String.Join(", ", new List<string>(speechModels).ToArray()));
+                    + (speechModels.Count == 0 ? "none" : String.Join(", ", new List<string>(speechModels).ToArray()))
+                    + ". Photo and game text reader " + (sceneReaderInstalled ? "ready." : "not installed.");
                 if (firstStatus)
                     SetStatus("Local engine ready. Audio is off.");
                 if (pendingInstallCommand != null)
@@ -1114,13 +1207,17 @@ namespace LiveTranslate
                             screenStateLabel.Text = (info == "" ? "Capture source unavailable." : info) + " Watching will retry.";
                     }
                 }
-                else if (channel == "screen_once" && (state == "error" || state == "stopped"))
-                    oneShotPending = false;
                 if (state == "stopped" || state == "error")
                     InvalidateRequests(channel);
                 if (state == "error" && info != "")
                 {
                     ReportCaptureError(channel, info);
+                }
+                if (channel == "screen_once" && (state == "error" || state == "stopped"))
+                {
+                    ClearOverlayChannel("screen");
+                    FinishReadOnce("Read once " + (state == "error" ? "failed" : "stopped before returning text")
+                        + " for " + ReadOnceTarget() + ". " + info, true, true);
                 }
 
                 UpdateControls();
@@ -1134,8 +1231,10 @@ namespace LiveTranslate
                 if ((type == "screen" || type == "screen_once") && !CurrentCaptureGeometry(message))
                 {
                     ClearOverlayChannel("screen");
-                    if (type == "screen_once") { oneShotPending = false; UpdateControls(); }
-                    SetStatus("The selected application moved while reading. Waiting for a fresh frame at its current position.");
+                    if (type == "screen_once")
+                        FinishReadOnce("Read once could not finish for " + ReadOnceTarget()
+                            + ". The selected application moved or became unavailable while reading.", true, true);
+                    else SetStatus("The selected application moved while reading. Waiting for a fresh frame at its current position.");
                     return;
                 }
                 if (type != "result") ClearCaptureError(channel, type == "screen" ? "Screen capture resumed." : null);
@@ -1149,14 +1248,16 @@ namespace LiveTranslate
                     : type != "result" && language != "mul" && !PriorityProfile(language) && !profiles.ContainsKey(language);
                 bool ignored = Flag(message, "ignored") || english || outsideLiveSources || String.IsNullOrWhiteSpace(Value(message, "text"));
                 if (type == "audio" && spokenQueue != null && spokenQueue.IsOwnVoice(Value(message, "original"), voiceClock.ElapsedMilliseconds)) ignored = true;
-                // A one-shot read can finish after a newer watch frame. Its result still
-                // belongs in the transcript; the active watcher owns the screen overlay.
+                // Read once retires the automatic session before sampling, so
+                // its current result owns the screen until fresh watching resumes.
                 bool drivesScreenOverlay = type == "screen" || (type == "screen_once" && !screenWanted);
                 if (language != "")
                     label += " / " + (type == "audio" && language == "zh" ? "Chinese" : ProfileName(language));
                 string transcriptLabel = label;
                 if (type == "screen" || type == "screen_once")
                     transcriptLabel = "SCREEN (" + (type == "screen" ? "automatic" : "Read once") + ")" + label.Substring("SCREEN".Length);
+                if (type == "screen_once") transcriptLabel += " · " + ReadOnceTarget();
+                else if (type == "screen") transcriptLabel += " · " + regionLabel.Text;
                 if (!ignored)
                 {
                     bool screen = type == "screen" || type == "screen_once";
@@ -1192,10 +1293,9 @@ namespace LiveTranslate
                     ClearOverlayChannel("screen");
                 if (type == "screen_once")
                 {
-                    oneShotPending = false;
-                    onceSession = NewSession();
-                    UpdateControls();
-                    SetStatus(ignored ? "No supported foreign text found in this area." : "Read once complete.");
+                    FinishReadOnce(ignored ? "Read once completed for " + ReadOnceTarget()
+                        + ". No supported foreign text was accepted. Earlier transcript entries are previous reads."
+                        : "Read once complete for " + ReadOnceTarget() + ".", true, ignored);
                 }
             }
             else if (type == "error")
@@ -1224,7 +1324,10 @@ namespace LiveTranslate
                 }
 
                 if (channel == "screen_once")
-                    oneShotPending = false;
+                {
+                    ClearOverlayChannel("screen");
+                    FinishReadOnce("Read once failed for " + ReadOnceTarget() + ". " + info, true, true);
+                }
                 UpdateControls();
             }
             else if (type == "status")
@@ -1405,6 +1508,8 @@ namespace LiveTranslate
             screenSession = NewSession();
             onceSession = NewSession();
             oneShotPending = false;
+            manualScreenRead.Cancel();
+            onceTargetDescription = "";
             profileBusy = false;
             SetSwitch(audioToggle, false);
             SetSwitch(screenToggle, screenArmed);
@@ -1466,9 +1571,9 @@ namespace LiveTranslate
 
         private void StartInstall(string command, string language)
         {
-            if (audioWanted || screenWanted)
+            if (audioWanted || screenWanted || oneShotPending || manualScreenRead.Pending)
             {
-                SetStatus("Turn listening and screen watching off before changing model files.");
+                SetStatus("Finish or cancel the screen read and turn listening and watching off before changing model files.");
                 return;
             }
 
@@ -1531,9 +1636,9 @@ namespace LiveTranslate
                 return;
             }
 
-            if (audioWanted || screenWanted)
+            if (audioWanted || screenWanted || oneShotPending || manualScreenRead.Pending)
             {
-                SetStatus("Pause screen watching and audio before installing components.");
+                SetStatus("Finish or cancel the screen read and pause watching and audio before installing components.");
                 return;
             }
 
@@ -1742,6 +1847,8 @@ namespace LiveTranslate
             screenSession = NewSession();
             onceSession = NewSession();
             oneShotPending = false;
+            manualScreenRead.Cancel();
+            onceTargetDescription = "";
             try
             {
                 if (current != null && !current.HasExited)

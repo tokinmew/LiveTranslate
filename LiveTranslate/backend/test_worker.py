@@ -195,7 +195,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_vertical_screen_profile_reaches_native_ocr_without_cli(self):
         seen = []
-        def recognize(region, language, executable):
+        def recognize(region, language, executable, **options):
             seen.append((language, executable))
             self.worker.screen_stop.set()
             return ""
@@ -270,7 +270,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_cancelled_one_shot_cannot_publish_or_translate_stale_image(self):
         entered, release = threading.Event(), threading.Event()
-        def recognize(*args):
+        def recognize(*args, **options):
             entered.set()
             release.wait(2)
             return "Old image"
@@ -297,7 +297,7 @@ class WorkerTests(unittest.TestCase):
             if event.get("type") == "screen" and event.get("session_id") == "new":
                 new_result.set()
         self.worker.send = send
-        def recognize(region, language, executable):
+        def recognize(region, language, executable, **options):
             calls.append(language)
             if len(calls) == 1:
                 entered.set()
@@ -371,6 +371,50 @@ class WorkerTests(unittest.TestCase):
         rows = [event for event in self.events if event["type"] == "screen"]
         self.assertEqual([False, True], [event["layout_only"] for event in rows])
         self.assertEqual(["English result", "English result"], [event["text"] for event in rows])
+
+    def check_initial_empty_watch(self, reading):
+        done = threading.Event()
+        scans = []
+        displayed = ["Earlier manual caption"]
+        old_send = self.worker.send
+        def send(event):
+            old_send(event)
+            if event["type"] == "screen_clear":
+                displayed[0] = ""
+            elif event["type"] == "screen":
+                displayed[0] = event["text"]
+        self.worker.send = send
+        def recognize(*args, **kwargs):
+            scans.append(reading)
+            if len(scans) == 4:
+                self.worker.dispatch({"command": "stop_screen"})
+                done.set()
+            return reading
+        original_request = self.worker._screen_request
+        def fast_request(item, channel):
+            request = original_request(item, channel)
+            request.interval = 0.01
+            return request
+        with patch.object(self.worker, "_screen_request", side_effect=fast_request), \
+             patch.object(self.worker.screen, "recognize", side_effect=recognize, create=True), \
+             patch.object(self.worker.text, "translate", return_value={"text": "", "language": "ja"}) as translate:
+            self.worker.dispatch({"command": "start_screen", "session_id": "resumed", "source": "ja",
+                                  "region": {"left": 0, "top": 0, "width": 100, "height": 100}})
+            self.worker.execute(self.worker.jobs.get_nowait())
+            self.assertTrue(done.wait(2))
+        self.assertEqual(4, len(scans))
+        self.assertEqual("", displayed[0], "A fresh empty watch left the earlier manual caption visible.")
+        clears = [event for event in self.events if event["type"] == "screen_clear"]
+        self.assertEqual(1, len(clears), "Repeated empty frames must not repeatedly clear the display.")
+        self.assertEqual(("screen", "resumed"), (clears[0]["channel"], clears[0]["session_id"]))
+        self.assertFalse(any(event["type"] in ("screen", "screen_once") for event in self.events))
+        return translate.call_count
+
+    def test_first_blank_watch_frame_clears_inherited_manual_caption_once(self):
+        self.assertEqual(0, self.check_initial_empty_watch(""))
+
+    def test_first_watch_frame_with_no_accepted_translation_clears_once(self):
+        self.assertEqual(1, self.check_initial_empty_watch("駅はどこですか"))
 
     def test_single_profile_requires_explicit_all_four_without_downloading(self):
         with patch.object(self.worker.checked_setup, "install") as checked:

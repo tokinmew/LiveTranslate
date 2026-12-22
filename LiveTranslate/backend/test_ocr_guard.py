@@ -420,6 +420,56 @@ class DesktopFragmentTests(unittest.TestCase):
         positions = [(source, spans)]
         self.assertEqual(source, filter_desktop_fragments(source, positions))
 
+    def photographed_browser_greeting(self):
+        # Actual accepted native spans on the supplied 1624x783 browser image.
+        # The は ink box stops 123px before 今 after a genuine 。 separator.
+        source = "こんにちは。今日はいい天気です。"
+        spans = [(0, 2, (245, 424, 367, 470)), (2, 3, (383, 419, 434, 470)),
+                 (3, 4, (450, 415, 494, 472)), (4, 5, (522, 417, 533, 472)),
+                 (6, 7, (656, 411, 778, 474)), (7, 8, (803, 417, 854, 472)),
+                 (8, 9, (872, 424, 897, 468)), (9, 11, (909, 424, 994, 468)),
+                 (11, 13, (1006, 411, 1297, 476)), (13, 14, (1197, 411, 1222, 476)),
+                 (14, 15, (1221, 411, 1261, 476))]
+        return source, spans
+
+    def test_exact_whole_sentence_proof_bridges_its_punctuation_gap(self):
+        source, spans = self.photographed_browser_greeting()
+        positions = [(source, spans)]
+        proof = [Word(source, (245, 411, 1297, 476), 96)]
+        self.assertEqual(source, filter_desktop_fragments(source, positions, proof))
+        self.assertEqual([(source, spans)], positions)
+
+    def test_long_sentence_gap_without_exact_confident_same_box_proof_is_not_bridged(self):
+        source, spans = self.photographed_browser_greeting()
+        box = (245, 411, 1297, 476)
+        for proof in ([], [Word(source, box, 87)], [Word(source.replace("いい", "悪い"), box, 99)],
+                      [Word(source, (246, 411, 1297, 476), 99)]):
+            with self.subTest(proof=proof):
+                positions = [(source, spans)]
+                self.assertNotEqual(source, filter_desktop_fragments(source, positions, proof))
+
+    def test_whole_row_proof_does_not_bridge_separate_labels_or_columns(self):
+        source, spans = self.photographed_browser_greeting()
+        for variant, shifted in (
+                (source.replace("。", " "), spans),
+                (source, [(s, e, (l+200, t, r+200, b) if s >= 6 else (l,t,r,b))
+                          for s,e,(l,t,r,b) in spans]),
+                (source, [(s, e, (l, t+150, r, b+150) if s >= 6 else (l,t,r,b))
+                          for s,e,(l,t,r,b) in spans])):
+            with self.subTest(variant=variant, shifted=shifted):
+                box = (min(b[0] for _,_,b in shifted), min(b[1] for _,_,b in shifted),
+                       max(b[2] for _,_,b in shifted), max(b[3] for _,_,b in shifted))
+                positions = [(variant, shifted)]
+                self.assertNotEqual(variant, filter_desktop_fragments(variant, positions, [Word(variant, box, 99)]))
+
+    def test_sentence_punctuation_does_not_turn_an_icon_only_run_into_prose(self):
+        source = "口回十一。ロノニへ"
+        spans = [(i, i+1, (20*i, 0, 20*i+20, 20)) for i in range(4)]
+        spans += [(i+5, i+6, (125+20*i, 0, 145+20*i, 20)) for i in range(4)]
+        positions = [(source, spans)]
+        self.assertEqual("", filter_desktop_fragments(source, positions, [Word(source, (0,0,205,20), 99)]))
+        self.assertEqual([], positions)
+
     def test_overlapping_envelope_does_not_break_connected_sentence_row(self):
         # Real native OCR of an authored clean sentence assigned 午後 a broad
         # envelope overlapping the next three tokens. A later narrow box must

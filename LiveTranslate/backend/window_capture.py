@@ -111,6 +111,22 @@ def _physical_thread(user):
             raise RuntimeError("Windows could not restore the capture thread's scaling context.")
 
 
+@contextmanager
+def physical_capture_scope():
+    """Keep each Windows sample in physical pixels, regardless of prior work.
+
+    MSS may set a process default while an application sample has a temporary
+    thread override. A later display sample must explicitly select its own
+    thread context instead of relying on that process default.
+    """
+    if os.name != "nt":
+        yield
+        return
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    with _physical_thread(user):
+        yield
+
+
 class _VisibleWindowQuery:
     """Read-only window geometry; never activates, moves or changes another app."""
     def __init__(self):

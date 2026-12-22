@@ -194,6 +194,7 @@ namespace LiveTranslate
             UpdateRegionLabel();
             CancelReadOnce();
             ReconfigureScreen();
+            ShowCaptureCue();   // retires an outline left from a display target
             SetStatus(target.VisiblePixels ?
                 "Visible application selected. Keep its whole window visible and uncovered. Minimize this dashboard while watching; Read once briefly clears LiveTranslate windows." :
                 "Capturing only the selected application. Keep it restored and rendering. If a browser cannot provide a frame, choose Visible application (browsers).");
@@ -363,7 +364,7 @@ namespace LiveTranslate
                 var detailTab = new TabPage("Recognition details") { BackColor = field, Padding = new Padding(8) };
                 imageTab.Controls.Add(picture);
                 var details = new ThemedTextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true,
-                    ScrollBars = ScrollBars.Vertical, WordWrap = true, Text = CaptureDiagnosticText(message),
+                    ScrollBars = ScrollBars.Vertical, WordWrap = true, Text = "Selected target: " + regionLabel.Text + "\r\n" + CaptureDiagnosticText(message),
                     BackColor = field, ForeColor = ink, BorderStyle = BorderStyle.None,
                     Name = "CaptureRecognitionDetails", AccessibleName = "Capture and unverified OCR diagnostics" };
                 detailTab.Controls.Add(details);
@@ -376,6 +377,9 @@ namespace LiveTranslate
                     "\nOne frame only; reopen to refresh. Recognition details shows unverified OCR. No screenshot is saved." };
                 preview.Controls.Add(tabs);
                 preview.Controls.Add(explanation);
+                preview.Controls.Add(new Label { Dock = DockStyle.Top, Height = 44, Padding = new Padding(12, 8, 12, 4),
+                    AutoEllipsis = true, ForeColor = ink, Text = "Captured target: " + regionLabel.Text,
+                    AccessibleName = "Selected capture target", Name = "CaptureTargetInfo" });
                 preview.FormClosed += delegate { picture.Image = null; frame.Dispose(); if (capturePreview == preview) capturePreview = null; };
                 WindowTheme.Apply(preview);
                 preview.Show(this);

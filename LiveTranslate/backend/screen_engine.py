@@ -31,6 +31,14 @@ PRIORITY_OCR = frozenset(("chi_tra", "chi_sim", "kor", "jpn", "jpn_vert"))
 _CAPTURE_LOCK = threading.Lock()
 _CAPTURE_INTENT = threading.local()
 
+def _touches_mask(box, masked):
+    """True when a text box reaches a rectangle hidden by one of our own windows."""
+    left, top, right, bottom = box
+    reach = max(3, round(0.35 * min(right - left, bottom - top)))
+    return any(left - reach < m_right and right + reach > m_left and top - reach < m_bottom and bottom + reach > m_top
+               for m_left, m_top, m_right, m_bottom in masked)
+
+
 class ScreenCaptureUnavailable(RuntimeError):
     """Screen pixels temporarily unavailable after desktop/display changes."""
 
@@ -69,7 +77,7 @@ def page_segmentation_mode(language: str, full_monitor: bool = False) -> int:
     return 11 if full_monitor else 6
 
 
-def confirm_desktop_labels(frame, positions, language, read, *, state=None, include_long=False):
+def confirm_desktop_labels(frame, positions, language, read, *, state=None, include_long=False, sentence_rows=()):
     """Reread short labels at their actual pixels, with bounded work per frame."""
     import math
     import unicodedata
@@ -90,6 +98,7 @@ def confirm_desktop_labels(frame, positions, language, read, *, state=None, incl
     attempted = state.setdefault("attempted", set())
     saved = state.setdefault("anchors", {})
     retry_at = state.setdefault("retry_at", {})
+    sentence_rows = set(sentence_rows)
     state["complete"] = True
     candidates = []
     for line, spans in positions:
@@ -104,11 +113,12 @@ def confirm_desktop_labels(frame, positions, language, read, *, state=None, incl
     for text, box in candidates:
         source = compact(text)
         glyphs = "".join(ch for ch in source if has_target_script(ch))
+        identity = source, tuple(box)
+        sentence = identity in sentence_rows
         # A square, plus or minus is indistinguishable from some single Han
         # characters. Such symbols need neighboring text or an explicit region.
-        if not glyphs or (len(glyphs) > 2 and not include_long) or (len(glyphs) == 1 and glyphs in DESKTOP_ICON_CONFUSABLE):
+        if not glyphs or (len(glyphs) > 2 and not include_long and not sentence) or (len(glyphs) == 1 and glyphs in DESKTOP_ICON_CONFUSABLE):
             continue
-        identity = source, tuple(box)
         if identity in seen or identity in attempted:
             continue
         seen.add(identity)
@@ -147,15 +157,19 @@ def confirm_desktop_labels(frame, positions, language, read, *, state=None, incl
         retry_at.pop(identity, None)
         observed = compact(checked[0])
         observed_glyphs = "".join(ch for ch in observed if has_target_script(ch))
-        if (observed != source if len(glyphs) <= 2 else observed_glyphs != glyphs):
+        if (observed != source if len(glyphs) <= 2 or sentence else observed_glyphs != glyphs):
             continue
         words = [word for word in parse_tsv(checked[1]) if has_target_script(word.text)]
         scored_glyphs = "".join(ch for word in words for ch in unicodedata.normalize("NFKC", word.text) if has_target_script(ch))
         scores = [word.confidence for word in words for char in word.text if has_target_script(char)]
         if scored_glyphs != observed_glyphs or len(scores) != len(glyphs):
             continue
-        confident = (scores and min(scores) >= 75 and sum(scores)/len(scores) >= 88
-                     if len(glyphs) <= 2 else scores and sum(scores)/len(scores) >= 65)
+        if sentence:
+            confident = scores and min(scores) >= 65 and sum(scores)/len(scores) >= 88
+        elif len(glyphs) <= 2:
+            confident = scores and min(scores) >= 75 and sum(scores)/len(scores) >= 88
+        else:
+            confident = scores and sum(scores)/len(scores) >= 65
         if confident:
             saved[identity] = Word(text, tuple(box), sum(scores)/len(scores))
     return list(saved.values())
@@ -163,6 +177,7 @@ def confirm_desktop_labels(frame, positions, language, read, *, state=None, incl
 
 class ScreenEngine:
     def __init__(self, data_dir: Path):
+        self.data_dir = Path(data_dir)
         self.root = Path(data_dir) / "tessdata"
         self.root.mkdir(parents=True, exist_ok=True)
         self.native_data_path = _tesseract_data_path(self.root)
@@ -173,6 +188,12 @@ class ScreenEngine:
         self._desktop_proof_state = None
         self._external_cache = None
         self._watch = threading.local()
+        # The detector-based reader is optional and loads on first use.
+        self.scene_reader_enabled = os.environ.get("LIVETRANSLATE_SCENE_READER", "1") != "0"
+        self._scene = None
+        self._scene_error = ""
+        self._scene_retry = 0.0
+        self._korean_lines = {}
 
     @contextmanager
     def watch_models(self):
@@ -359,6 +380,94 @@ class ScreenEngine:
             return str(target)
         raise RuntimeError("Use checked model setup for the four priority languages, or select an already installed OCR language.")
 
+    def scene_reader_ready(self, source="auto", executable=""):
+        """Use the detector-based reader for the four starter languages when its checked files exist."""
+        from scene_reader import SUPPORTED_SOURCES, installed
+        if self._scene_error and time.monotonic() >= self._scene_retry:
+            # Reinstalling the reader repairs a damaged file without a restart.
+            self._scene_error = ""
+        return bool(self.scene_reader_enabled and not executable and not self._scene_error
+                    and source in SUPPORTED_SOURCES and installed(self.data_dir))
+
+    def scene_reader_status(self):
+        from scene_reader import installed
+        return {"installed": installed(self.data_dir), "enabled": self.scene_reader_enabled,
+                "error": self._scene_error}
+
+    def _read_scene(self, image, rgb_source, source, manual, korean=None):
+        """Find and read text lines. Returns (regions, raw, details) in physical pixels."""
+        from scene_reader import SceneReader, acceptable, hangul_candidate, located_regions, merge_overlaps
+        from screen_geometry import physical_box
+        if self._scene is None:
+            self._scene = SceneReader(self.data_dir)
+        if rgb_source is not None:
+            frame, left, top = rgb_source
+            origin, scale = (left, top), (1.0, 1.0)
+        else:
+            frame = image
+            x, y, sx, sy = image.info.get("desktop_map", (0, 0, 1, 1))
+            origin, scale = (x, y), (sx, sy)
+        # A watched 4K frame is halved once; a deliberate single read keeps more detail.
+        lines = self._scene.read(frame, max_side=2880 if manual else 1920)
+        accepted = [line for line in lines if acceptable(line)]
+        raw = ["%s\t%.2f" % (line.text, line.confidence) for line in lines if has_target_script(line.text)]
+        if korean is not None:
+            import hashlib
+            fresh = {}
+            attempts = 0
+            for line in lines:
+                if line in accepted or not hangul_candidate(line):
+                    continue
+                crop = frame.crop(line.box)
+                key = hashlib.blake2b(crop.tobytes() + bytes(str(crop.size), "ascii"), digest_size=16).digest()
+                if key in self._korean_lines:
+                    result = self._korean_lines[key]
+                elif attempts < 6:
+                    attempts += 1
+                    result = korean(crop, line)
+                else:
+                    continue
+                fresh[key] = result
+                if result is not None:
+                    accepted.append(result)
+                    raw.append("%s\t%.2f\tkor" % (result.text, result.confidence))
+            # Remember only lines still on screen; an unchanged frame costs nothing.
+            self._korean_lines = fresh
+        accepted = merge_overlaps(accepted)
+        accepted.sort(key=lambda line: (line.box[1], line.box[0]))
+        regions, details = located_regions(accepted, source, origin, scale)
+        return regions, raw, details
+
+    @staticmethod
+    def _korean_line(read, crop, line):
+        """Read one detected line with the Korean recogniser; accept only confident Hangul."""
+        from PIL import Image, ImageOps
+        from ocr_guard import parse_tsv
+        from scene_reader import Glyph, Line
+        gray = ImageOps.grayscale(crop)
+        if gray.height < 40:
+            factor = min(3, 48 / max(1, gray.height))
+            gray = gray.resize((round(gray.width * factor), round(gray.height * factor)), Image.Resampling.LANCZOS)
+        background = max(range(256), key=gray.histogram().__getitem__)
+        gray = ImageOps.expand(gray, border=10, fill=background)
+        checked = read(gray, "kor", 7, 0.6)
+        if not checked or not checked[1]:
+            return None
+        words = [word for word in parse_tsv(checked[1]) if word.text.strip()]
+        # The page text keeps real word spacing; word boxes split syllables apart.
+        text = " ".join(checked[0].split())
+        if not text or "".join(text.split()) != "".join(word.text for word in words):
+            return None
+        hangul = [ch for ch in text if 0xAC00 <= ord(ch) <= 0xD7A3]
+        letters = [ch for ch in text if ch.isalnum()]
+        scores = [word.confidence for word in words if any(0xAC00 <= ord(ch) <= 0xD7A3 for ch in word.text)]
+        if len(hangul) < 2 or len(hangul) < 0.6 * len(letters) or not scores or sum(scores) / len(scores) < 80:
+            return None
+        confidence = sum(scores) / len(scores) / 100
+        step = 1 / len(text)
+        glyphs = [Glyph(ch, confidence, index * step, (index + 1) * step) for index, ch in enumerate(text)]
+        return Line(text, confidence, line.box, line.quad, line.angle, line.vertical, glyphs)
+
     def recognize_watched(self, region, language, executable, profile, tracked_boxes, **options):
         return self.recognize(region, language, executable, tracking=(profile, tracked_boxes), source=profile, **options)
 
@@ -429,7 +538,10 @@ class ScreenEngine:
         # Skip both OCR engines on unchanged pixels. Store only a digest and
         # the filtered result. Temporary image objects remain confined to a frame.
         geometry = image.info.get("desktop_map") if isinstance(getattr(image, "info", None), dict) else None
+        manual_read = bool(getattr(_CAPTURE_INTENT, "manual", False)) or _frame is not None
+        use_scene = self.scene_reader_ready(source, executable)
         signature = (source, language, command, tag, local_ready, frozenset(available), psm, tuple(sorted(rect.items())), tuple(exclude_windows),
+                     use_scene, manual_read if use_scene else False,
                      image.size, geometry,
                        hashlib.blake2b(signature_frame.tobytes(), digest_size=16).digest())
         if (self._last_frame is not None and self._last_frame[0] == signature
@@ -472,11 +584,24 @@ class ScreenEngine:
         horizontal_regions = []
         partial_vertical = False
         partial_desktop = False
+        region_details = {}
+        masked = [tuple(box) for box in frame_info.get("masked_bounds", ())]
         def finish(text, retry=None):
             regions = horizontal_regions + [(value, [(0,len(value),box)] if box else [])
                                             for value, box in vertical_positions]
+            if masked and regions:
+                # A LiveTranslate window hid part of this capture. A row that
+                # runs into that hidden area is incomplete: half a sign
+                # translates into a confident but wrong caption.
+                kept = [(value, spans) for value, spans in regions
+                        if not any(_touches_mask(box, masked) for _, _, box in spans)]
+                if len(kept) != len(regions):
+                    capture_info["cut_by_overlay"] = len(regions) - len(kept)
+                    regions = kept
+                    text = "\n".join(value for value, _ in regions)
             text = LocatedText(text, regions)
             text.capture_info = capture_info
+            text.region_details = region_details
             text.raw_ocr = "\n".join(dict.fromkeys(raw_reads))[:4000]
             if extended:
                 text.verified_source = source
@@ -492,6 +617,24 @@ class ScreenEngine:
                 expires = min(expires, now + .75)
             self._last_frame = signature, text, expires
             return sample_frame(text, rgb_source, tracking)
+
+        if use_scene:
+            try:
+                korean = None
+                if source in ("auto", "ko") and "kor" in available and (native is not None or command):
+                    korean = lambda crop, line: self._korean_line(read, crop, line)
+                horizontal_regions, scene_raw, details = self._read_scene(image, rgb_source, source, manual_read, korean)
+            except Exception as exc:
+                # A damaged optional model must never stop screen reading.
+                # Use the classic reader now and try the new one again later.
+                self._scene_error = str(exc)[:300] or exc.__class__.__name__
+                self._scene_retry = time.monotonic() + 120
+                self._scene = None
+            else:
+                raw_reads[:] = scene_raw[:40]
+                region_details.update(details)
+                capture_info["reader"] = "scene"
+                return finish("\n".join(value for value, _ in horizontal_regions))
 
         if extended:
             from ocr_guard import parse_tsv
@@ -609,8 +752,14 @@ class ScreenEngine:
             if self._desktop_proof_state is None or self._desktop_proof_state[0] != signature:
                 self._desktop_proof_state = (signature, {})
             proof_state = self._desktop_proof_state[1]
+            from ocr_guard import sentence_gap_row
+            from screen_geometry import union
+            import unicodedata
+            sentence_rows = {("".join(unicodedata.normalize("NFKC", line).split()),
+                              tuple(union([box for _, _, box in spans])))
+                             for line, spans in positions if sentence_gap_row(line, spans)}
             anchors = confirm_desktop_labels(cover_frame, positions, language, read, state=proof_state,
-                                            include_long=scene_bands is not None)
+                                            include_long=scene_bands is not None, sentence_rows=sentence_rows)
             partial_desktop = not proof_state["complete"]
             if scene_bands is not None:
                 # Prepared scenery rows can turn repeated fabric strokes into
@@ -829,7 +978,9 @@ class ScreenEngine:
         # Read once, preview and watching can arrive on different worker threads.
         # Keep each capture lease intact until its frame has been returned.
         with _CAPTURE_LOCK:
-            return ScreenEngine._capture_frame(rect, exclude_windows, manual=bool(getattr(_CAPTURE_INTENT, "manual", False)))
+            from window_capture import physical_capture_scope
+            with physical_capture_scope():
+                return ScreenEngine._capture_frame(rect, exclude_windows, manual=bool(getattr(_CAPTURE_INTENT, "manual", False)))
 
     @staticmethod
     def _capture_frame(rect, exclude_windows=(), manual=False):
@@ -890,6 +1041,9 @@ class ScreenEngine:
         from screen_geometry import capture_map
         capture_map(image, rect)
         image.info["glyph_source"] = (original, rect["left"], rect["top"])
+        right, bottom = rect["left"] + rect["width"], rect["top"] + rect["height"]
+        image.info["masked_bounds"] = [box for box in ((max(rect["left"], l), max(rect["top"], t), min(right, r), min(bottom, b))
+                                                       for l, t, r, b in bounds) if box[0] < box[2] and box[1] < box[3]]
         image.info["capture_info"] = dict(source="display", width=original.width, height=original.height,
                                            masked_percent=ScreenEngine._masked_percent(rect, bounds), manual=manual,
                                            capture_bounds={key: rect[key] for key in ("left", "top", "width", "height")})

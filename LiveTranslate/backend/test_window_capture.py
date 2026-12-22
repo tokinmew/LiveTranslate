@@ -14,7 +14,7 @@ from PIL import Image
 from screen_engine import ScreenCaptureUnavailable, ScreenEngine
 from window_capture import (HEADER, MAGIC, capture_application, validate_target, _enable_physical_pixels,
                             _native_capture, _covered_by_displays, _physical_thread,
-                            _VisibleWindowQuery, capture_visible_application)
+                            _VisibleWindowQuery, capture_visible_application, physical_capture_scope)
 
 
 class ApplicationCaptureTests(unittest.TestCase):
@@ -126,6 +126,34 @@ class ApplicationCaptureTests(unittest.TestCase):
 
 
 class VisibleApplicationTests(unittest.TestCase):
+    def test_physical_capture_scope_is_noop_outside_windows(self):
+        with patch("window_capture.os.name", "posix"), \
+             patch("window_capture.ctypes.WinDLL", create=True) as loader:
+            with physical_capture_scope():
+                pass
+        loader.assert_not_called()
+
+    def test_nested_physical_scopes_restore_outer_then_original_context(self):
+        state = dict(thread=111)
+        user = MagicMock()
+        def awareness(value):
+            previous = state["thread"]
+            state["thread"] = value.value
+            return previous
+        user.SetThreadDpiAwarenessContext.side_effect = awareness
+        physical = ctypes.c_void_p(-4).value
+        with patch("window_capture.os.name", "nt"), \
+             patch("window_capture.ctypes.WinDLL", return_value=user, create=True):
+            with physical_capture_scope():
+                self.assertEqual(physical, state["thread"])
+                with _physical_thread(user):
+                    self.assertEqual(physical, state["thread"])
+                self.assertEqual(physical, state["thread"])
+            self.assertEqual(111, state["thread"])
+        self.assertEqual(4, user.SetThreadDpiAwarenessContext.call_count)
+        user.SetProcessDpiAwarenessContext.assert_not_called()
+        user.SetProcessDPIAware.assert_not_called()
+
     def test_visible_mode_is_explicit_not_a_false_or_truthy_fallback(self):
         self.assertEqual(dict(window=12, process=45, visible=True),
                          validate_target(dict(window=12, process=45, visible=True)))

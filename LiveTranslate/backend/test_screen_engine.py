@@ -75,6 +75,34 @@ class DesktopLabelConfirmationTests(unittest.TestCase):
         self.assertEqual(1, len(confirm_desktop_labels(self.frame(), source, "jpn", read, include_long=True)))
         self.assertEqual([], confirm_desktop_labels(self.frame(), source, "jpn", lambda *args: ("別の言葉", read.return_value[1]), include_long=True))
 
+    def test_sentence_gap_proof_requires_exact_punctuation_and_strong_complete_glyphs(self):
+        text = "こんにちは。今日はいい天気です。"
+        box = (-90, 0, 40, 20)
+        source = [(text, [(0, len(text), box)])]
+        rows = {(text, box)}
+        data = "5\t1\t1\t1\t1\t1\t10\t10\t130\t30\t96\t" + text
+        read = MagicMock(return_value=(text, data))
+        self.assertEqual([], confirm_desktop_labels(self.frame(), source, "jpn", read))
+        read.assert_not_called()
+        proof = confirm_desktop_labels(self.frame(), source, "jpn", read, sentence_rows=rows)
+        self.assertEqual([(text, box)], [(word.text, word.box) for word in proof])
+        weak_glyph = ("5\t1\t1\t1\t1\t1\t10\t10\t10\t30\t0\t" + text[0] + "\n" +
+                      "5\t1\t1\t1\t1\t2\t20\t10\t120\t30\t99\t" + text[1:])
+        for answer in ((text.replace("。", "！"), data), (text, data.replace("\t96\t", "\t87\t")),
+                       (text, weak_glyph), None):
+            with self.subTest(answer=answer):
+                self.assertEqual([], confirm_desktop_labels(self.frame(), source, "jpn", lambda *args: answer,
+                                                            sentence_rows=rows))
+
+    def test_long_sentence_proofs_share_the_existing_fixed_read_budget(self):
+        text = "こんにちは。今日はいい天気です。"
+        boxes = [(-90+i*2, 0, 40+i*2, 20) for i in range(20)]
+        source = [(text, [(0, len(text), box)]) for box in boxes]
+        read = MagicMock(return_value=None)
+        confirm_desktop_labels(self.frame(), source, "jpn", read,
+                               sentence_rows={(text, box) for box in boxes})
+        self.assertEqual(6, read.call_count)
+
     def test_transient_timeout_is_retried_without_caching_a_false_rejection(self):
         source = [("門", [(0, 1, (-70, 0, -50, 20))])]
         state = {}

@@ -1,4 +1,16 @@
-# LiveTranslate 0.8.2 for Windows 11 x64
+# LiveTranslate 0.8.4 for Windows 11 x64
+
+**New in 0.8.4.** Open **Settings → Language files → Install text reader** once. The optional photo and game text reader finds each line of text in a picture before reading it, so signs in photos, game and VR text and whole web pages are read without drawing a tight area first. Chinese, Japanese and Korean use it as soon as it is installed; nothing else changes if you skip it.
+
+**Read text behind this window** (Settings → Dashboard, on by default) leaves LiveTranslate out of screen captures while it watches a display or area, so the dashboard no longer hides the text on a single monitor. During that time the dashboard is also absent from screenshots and screen sharing; turn watching off, or untick the option, before taking a screenshot of LiveTranslate. A SteamVR session suspends it automatically.
+
+Under **Auto**, text written only in kanji follows Japanese kana in the same picture. For a lone sign, set **Settings → Kanji-only text (Auto)** to Japanese or Chinese, or simply select the language on the dashboard. **Read once** now outlines the area it reads for a moment; if the outline appears on another monitor, choose the right display under **Capture area**.
+
+**Read once** now clears old screen overlays and temporarily pauses an active watcher so its old frames cannot replace the manual result. Watching resumes from fresh pixels only if still armed. Empty/failed manual reads produce a **SCREEN CHECK** diagnostic; earlier transcript entries are history. An empty first scan after resuming also clears inherited manual labels.
+
+The read status and **Preview** identify the selected source, including display identifiers. Read once keeps this explicit source; moving the dashboard or viewing another monitor does not retarget it. If the browser shows a greeting but the app returns a previous sign, open Preview and compare the actual captured pixels. Select the browser/window or draw around the changing test panel, and choose Japanese for the Japanese test. Put the test page in its own browser window to exclude foreign text remaining elsewhere in a chat or page.
+
+The supplied full-page Japanese greeting also exposed a punctuation gap being treated as unrelated labels. A bounded reread of the original pixels must confirm the complete sentence, punctuation and confidence before its parts retain that context. This repairs the measured greeting without loosening global icon, English or clothing-pattern checks. Display/area sampling now requests physical coordinates explicitly on its own thread, including after changing capture modes; actual monitor and scaling checks remain required.
 
 This candidate adds **Capture area → Visible application (browsers)** for browsers that cannot provide a background frame. Keep the selected window fully visible and uncovered. **Read once** and **Preview** briefly clear overlapping LiveTranslate windows; continuous watching requires minimizing the dashboard if it covers the source. It samples only that application's client area, checks window identity and visibility, and never silently changes to a desktop capture. Moving or resizing the selected application clears old overlays and rejects late results from its previous position.
 

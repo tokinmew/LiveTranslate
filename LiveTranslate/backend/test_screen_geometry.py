@@ -106,7 +106,7 @@ class MappingTests(unittest.TestCase):
         with TemporaryDirectory() as root, patch("worker.TextEngine",FakeText), patch("worker.AudioEngine",FakeAudio), patch("worker.ScreenEngine",FakeScreen):
             w=Worker(Path(root),send)
             try:
-                with patch.object(w.screen,"recognize",side_effect=lambda *a: next(frames, ""),create=True), patch.object(w.text,"translate",wraps=w.text.translate) as translate:
+                with patch.object(w.screen,"recognize",side_effect=lambda *a, **k: next(frames, ""),create=True), patch.object(w.text,"translate",wraps=w.text.translate) as translate:
                     w.start_screen({"source":"ja","interval":0.5})
                     self.assertTrue(progress.wait(5))
                     w.dispatch({"command":"stop_screen"})

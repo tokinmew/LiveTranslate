@@ -1,6 +1,7 @@
 """Use synthetic frames to check source overlays never replace input to OCR."""
 import sys
 import unittest
+import ctypes
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +9,83 @@ from screen_engine import ScreenCaptureUnavailable, ScreenEngine
 
 
 class ScreenSampleTests(unittest.TestCase):
+    def test_display_sample_after_visible_sample_reasserts_physical_thread_context(self):
+        from PIL import Image
+        physical = ctypes.c_void_p(-4).value
+        unaware, per_monitor = 111, 222
+        state = dict(thread=unaware, process=unaware, fail=False)
+        user = MagicMock()
+        def awareness(value):
+            previous = state["thread"]
+            state["thread"] = value.value
+            return previous
+        user.SetThreadDpiAwarenessContext.side_effect = awareness
+        bounds = dict(left=-190, top=20, width=60, height=16)
+        primary = dict(left=0, top=0, width=100, height=80, is_primary=True)
+        operations = []
+        def require_physical(operation):
+            self.assertEqual(physical, state["thread"], operation + " used virtualized coordinates")
+            operations.append(operation)
+        query = MagicMock(user=user)
+        def snapshot(target):
+            require_physical("client bounds")
+            return dict(bounds)
+        query.snapshot.side_effect = snapshot
+        query.unobscured.side_effect = lambda *args: require_physical("window stacking")
+        test = self
+        class FakeMss:
+            def __init__(self):
+                # Model MSS's real process-default side effect without any
+                # native call. It cannot repair an explicit thread override.
+                state["process"] = per_monitor
+                require_physical("MSS construction")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            @property
+            def monitors(self):
+                require_physical("monitor geometry")
+                return [dict(left=-200, top=0, width=300, height=80),
+                        dict(left=-200, top=0, width=200, height=80), primary]
+            def grab(self, rect):
+                require_physical("pixel sample")
+                test.assertIn(rect, [bounds, {key: primary[key] for key in ("left", "top", "width", "height")}])
+                if state["fail"]:
+                    raise OSError("synthetic sample failure")
+                image = Image.new("RGB", (rect["width"], rect["height"]), (12, 34, 56))
+                return SimpleNamespace(size=image.size, rgb=image.tobytes())
+        def exchange(*args):
+            operations.append("capture lease")
+            return True
+        def visible_bounds(*args, **kwargs):
+            require_physical("overlay bounds")
+            return []
+        with patch("window_capture.os.name", "nt"), \
+             patch("window_capture.ctypes.WinDLL", return_value=user, create=True), \
+             patch("window_capture._VisibleWindowQuery", return_value=query), \
+             patch.dict(sys.modules, {"mss": SimpleNamespace(mss=FakeMss),
+                                      "mss.exception": SimpleNamespace(ScreenShotError=OSError)}), \
+             patch.object(ScreenEngine, "_sample_messages", return_value=exchange), \
+             patch.object(ScreenEngine, "_visible_bounds", side_effect=visible_bounds):
+            visible = ScreenEngine._capture(dict(window=20, process=30, visible=True), [10])
+            self.assertEqual(bounds, visible.info["capture_info"]["capture_bounds"])
+            self.assertEqual((unaware, per_monitor), (state["thread"], state["process"]))
+            display = ScreenEngine._capture(bounds, [10])
+            self.assertEqual(bounds, display.info["capture_info"]["capture_bounds"])
+            self.assertEqual(unaware, state["thread"])
+            state["fail"] = True
+            with self.assertRaises(ScreenCaptureUnavailable):
+                ScreenEngine._capture(bounds, [10])
+            self.assertEqual(unaware, state["thread"])
+            state["fail"] = False
+            display = ScreenEngine._capture({"monitor": "primary"}, [10])
+            self.assertEqual({key: primary[key] for key in ("left", "top", "width", "height")},
+                             display.info["capture_info"]["capture_bounds"])
+            self.assertEqual(unaware, state["thread"])
+        self.assertIn("overlay bounds", operations)
+        self.assertIn("monitor geometry", operations)
+        user.SetProcessDpiAwarenessContext.assert_not_called()
+        user.SetProcessDPIAware.assert_not_called()
+
     def test_visible_application_hides_own_windows_and_preserves_physical_geometry(self):
         from PIL import Image
         from screen_geometry import physical_box

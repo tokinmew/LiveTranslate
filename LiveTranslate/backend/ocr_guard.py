@@ -442,6 +442,52 @@ def weak_foreign_line(text):
 DESKTOP_ICON_CONFUSABLE = frozenset("一二三十口回ロノニヘへくエ工リ全図圖图丨丿丶ᄆᄉᄂᄀ")
 
 
+def sentence_gap_row(line, spans):
+    """Locate a complete CJK sentence whose punctuation explains one wide gap.
+
+    This only selects an original-pixel proof candidate. It never approves a
+    word or turns a distant label/column into supporting source evidence.
+    """
+    from statistics import median
+
+    glyphs = "".join(ch for ch in line if has_target_script(ch))
+    if (len(glyphs) < 8 or not any(ch not in DESKTOP_ICON_CONFUSABLE for ch in glyphs)
+            or any(not (has_target_script(ch) or ch.isspace() or ch in "。！？、，,.!?「」『』（）()") for ch in line)):
+        return False
+    nodes = []
+    for start, end, box in spans:
+        if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(line)
+                or not isinstance(box, (tuple, list)) or len(box) != 4
+                or not all(type(value) in (int, float) and math.isfinite(value) for value in box)
+                or box[0] >= box[2] or box[1] >= box[3]):
+            return False
+        nodes.append((start, end, box))
+    if not nodes or "".join(ch for start, end, _ in nodes for ch in line[start:end] if has_target_script(ch)) != glyphs:
+        return False
+    ordered = sorted(nodes, key=lambda node: node[2][0])
+    boxes = [node[2] for node in ordered]
+    height = median(box[3] - box[1] for box in boxes)
+    centers = [(box[1] + box[3]) / 2 for box in boxes]
+    width = max(box[2] for box in boxes) - min(box[0] for box in boxes)
+    envelope = max(box[3] for box in boxes) - min(box[1] for box in boxes)
+    if (max(centers) - min(centers) > .7 * height
+            or not .55 <= width / len(glyphs) / envelope <= 1.35):
+        return False
+    right_edge, source_end = ordered[0][2][2], ordered[0][1]
+    gaps = 0
+    for start, end, box in ordered[1:]:
+        gap = box[0] - right_edge
+        if gap > 1.5 * height:
+            separator = line[source_end:start]
+            if (gap > 2.5 * height or not any(ch in "。！？" for ch in separator)
+                    or any(not (ch.isspace() or ch in "。！？") for ch in separator)):
+                return False
+            gaps += 1
+        if box[2] > right_edge:
+            right_edge, source_end = box[2], end
+    return gaps == 1
+
+
 def filter_desktop_fragments(text, positions, verified_spans=()):
     """Require local text evidence for CJK OCR of an entire desktop/application.
 
@@ -550,8 +596,17 @@ def filter_desktop_fragments(text, positions, verified_spans=()):
                 connected = False
                 break
             right_edge = max(right_edge, box[2])
+        sentence_gap = sentence_gap_row(rows[row], [(nodes[index][1], nodes[index][2], nodes[index][3])
+                                                    for index in indices])
+        sentence_proof = sentence_gap and verified(rows[row], union_box)
         compact_row = (max(centers) - min(centers) <= 0.7 * height and
-                       connected)
+                       (connected or sentence_proof))
+        if sentence_gap and not sentence_proof:
+            # A damaged sentence fragment can translate into an unrelated word.
+            # Without complete original-pixel proof, keep this row silent.
+            for index in indices:
+                eligible[index] = False
+            continue
         if (complete_source and len(glyphs) >= 2 and verified(rows[row], union_box)
                 and compact_row and 0.55 <= (union_box[2] - union_box[0]) / len(glyphs) /
                     (union_box[3] - union_box[1]) <= 1.35):

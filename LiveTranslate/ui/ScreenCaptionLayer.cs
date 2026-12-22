@@ -83,9 +83,31 @@ namespace LiveTranslate
                 current.Add(new Entry(text, source, capture, cover as string, panel));
                 if (current.Count >= 32) break;
             }
+            GrowUnreadableLabels(capture);
             if (show && current.Count > 0 && windows.Count > 0) BindExistingWindows();
             SetEnabled(show);
             if (temporary && current.Count > 0) oneShot.Start();
+        }
+
+        // A translation that cannot be read inside a small or vertical sign's box
+        // gets a larger box around the same centre. Its repair image was measured
+        // for the original box, so the grown label uses the sampled panel colour.
+        private void GrowUnreadableLabels(Rectangle capture)
+        {
+            if (current.Count == 0) return;
+            var boxes = new List<Rectangle>(current.Count);
+            foreach (Entry row in current) boxes.Add(row.Source);
+            for (int i = 0; i < current.Count; i++)
+            {
+                Entry row = current[i];
+                int rows = capture.Height;
+                try { rows = Screen.FromRectangle(row.Source).Bounds.Height; }
+                catch (Exception) { }
+                Rectangle grown = CaptionFit.Readable(row.Source, row.Text, capture, CaptionFit.ReadableFont(rows), boxes, i);
+                if (grown == row.Source) continue;
+                current[i] = new Entry(row.Text, grown, row.Viewport, null, row.Panel);
+                boxes[i] = grown;
+            }
         }
 
         private CaptionOverlay NewWindow()

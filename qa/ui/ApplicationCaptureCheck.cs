@@ -104,6 +104,101 @@ internal static class ApplicationCaptureCheck
         Call(app, "SelectApplication", target);
     }
 
+    // Compiled with the native UI fixture, but not executed while computer use
+    // is paused. All engine commands go to memory, never a running worker.
+    static void SerializedReadOnce(MainForm app, ApplicationCaptureTarget target)
+    {
+        var oldHistory = new List<CaptionEntry>(Field<List<CaptionEntry>>(app, "history"));
+        var profiles = Field<Dictionary<string, Dictionary<string, object>>>(app, "profiles");
+        Dictionary<string, object> oldJapanese;
+        bool hadJapanese = profiles.TryGetValue("ja", out oldJapanese);
+        bool oldOcrStatus = Field<bool>(app, "hasOcrStatus");
+        string oldCheckedPath = Field<string>(app, "checkedOcrPath");
+        profiles["ja"] = new Dictionary<string, object> { { "screen_ready", true } };
+        Put(app, "hasOcrStatus", false);
+        Put(app, "checkedOcrPath", Field<TextBox>(app, "tesseractPath").Text.Trim());
+        using (Process identity = Process.GetCurrentProcess())
+        using (var wire = new MemoryStream())
+        using (var writer = new StreamWriter(wire))
+        {
+            writer.AutoFlush = true;
+            Put(app, "worker", identity); Put(app, "inputWriter", writer); Put(app, "connected", true);
+            var manual = Field<ScreenReadOwnership>(app, "manualScreenRead");
+            var vr = Field<VrCaptionState>(app, "vrCaptionState");
+            try
+            {
+                Put(app, "screenWanted", true); Put(app, "screenArmed", true); Put(app, "screenSession", "before-manual");
+                vr.Present("screen", "Old sign", 0);
+                Call(app, "ReadScreenOnce", null, EventArgs.Empty);
+                string first = Field<string>(app, "onceSession");
+                Check(Field<bool>(app, "oneShotPending") && manual.Pending && manual.ResumeWatch && !Field<bool>(app, "screenWanted")
+                    && Field<string>(app, "screenSession") != "before-manual" && vr.Read(1, 0) == null,
+                    "Read once synchronously clears screen output and retires its automatic session");
+                Call(app, "TryStartScreen");
+                Check(!Field<bool>(app, "screenWanted"), "An armed watcher cannot restart during the manual request");
+                var history = Field<List<CaptionEntry>>(app, "history");
+                int beforeLate = history.Count;
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "screen" }, { "session_id", "before-manual" },
+                    { "language", "ja" }, { "text", "Late old sign" }, { "original", "標識" } });
+                Check(history.Count == beforeLate && vr.Read(1, 0) == null,
+                    "A retired automatic frame cannot republish an old sign during Read once");
+                Call(app, "ReadScreenOnce", null, EventArgs.Empty);
+                string second = Field<string>(app, "onceSession");
+                Check(second != first && manual.Pending && manual.ResumeWatch,
+                    "Repeated Read once keeps watch intent while replacing the old manual session");
+                var bounds = ApplicationCapture.Bounds(target);
+                var ticket = new Dictionary<string, object> { { "left", bounds.Left }, { "top", bounds.Top },
+                    { "width", bounds.Width }, { "height", bounds.Height } };
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "screen_once" }, { "session_id", second },
+                    { "capture_bounds", ticket }, { "language", "ja" }, { "text", "Hello" }, { "original", "こんにちは" } });
+                Check(!manual.Pending && !Field<bool>(app, "oneShotPending") && Field<bool>(app, "screenWanted")
+                    && vr.Read(1, 0) == "Hello" && history[history.Count - 1].Label.Contains("Read once"),
+                    "A current manual result owns presentation before a fresh automatic session resumes");
+                string sent = System.Text.Encoding.UTF8.GetString(wire.ToArray());
+                Check(sent.Contains("read_screen_once") && sent.Contains("stop_screen") && sent.Contains("start_screen")
+                    && Field<ApplicationCaptureTarget>(app, "captureApplication") == target,
+                    "Manual serialization resumes through new commands without changing the selected capture target");
+
+                Call(app, "ReadScreenOnce", null, EventArgs.Empty);
+                string empty = Field<string>(app, "onceSession");
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "screen_once" }, { "session_id", empty },
+                    { "capture_bounds", ticket }, { "language", "ja" }, { "text", "" }, { "original", "" }, { "ignored", true } });
+                Check(vr.Read(1, 0) == null && history[history.Count - 1].Label == "SCREEN CHECK"
+                    && history[history.Count - 1].Text.Contains("No supported foreign text")
+                    && Field<Label>(app, "status").Text.Contains(target.Title),
+                    "An empty manual result clears old output and records a new target-specific diagnostic");
+
+                Call(app, "ReadScreenOnce", null, EventArgs.Empty);
+                string failed = Field<string>(app, "onceSession");
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "capture_state" }, { "channel", "screen_once" },
+                    { "session_id", failed }, { "state", "error" }, { "message", "Synthetic capture unavailable" } });
+                Check(vr.Read(1, 0) == null && !manual.Pending && Field<bool>(app, "screenWanted")
+                    && Field<Label>(app, "status").Text.StartsWith("Read once failed for "),
+                    "A failed read leaves a fresh visible outcome and resumes only the armed watcher");
+
+                Call(app, "ReadScreenOnce", null, EventArgs.Empty);
+                string cancelled = Field<string>(app, "onceSession");
+                Call(app, "SetSwitch", Field<ModernSwitch>(app, "screenToggle"), false);
+                Call(app, "ScreenToggleChanged", null, EventArgs.Empty);
+                beforeLate = history.Count;
+                Call(app, "HandleMessage", new Dictionary<string, object> { { "type", "screen_once" }, { "session_id", cancelled },
+                    { "capture_bounds", ticket }, { "language", "ja" }, { "text", "Late hello" }, { "original", "こんにちは" } });
+                Check(!manual.Pending && !Field<bool>(app, "oneShotPending") && !Field<bool>(app, "screenWanted")
+                    && history.Count == beforeLate, "Watch off cancels the manual owner and rejects its late result");
+            }
+            finally
+            {
+                // Never allow normal CloseWorker to stop this fixture process.
+                Put(app, "worker", null); Put(app, "inputWriter", null); Put(app, "connected", false);
+                Put(app, "screenArmed", false); Call(app, "StopScreen"); Call(app, "CancelReadOnce");
+                Put(app, "hasOcrStatus", oldOcrStatus); Put(app, "checkedOcrPath", oldCheckedPath);
+                if (hadJapanese) profiles["ja"] = oldJapanese; else profiles.Remove("ja");
+                var history = Field<List<CaptionEntry>>(app, "history");
+                history.Clear(); history.AddRange(oldHistory); Call(app, "RenderCaptions");
+            }
+        }
+    }
+
     static void SeedAudioDiagnostic(MainForm app)
     {
         Put(app, "audioWanted", true); Put(app, "audioSession", "retired-audio");
@@ -179,6 +274,7 @@ internal static class ApplicationCaptureCheck
                     { "left", bounds.Left }, { "top", bounds.Top }, { "width", bounds.Width }, { "height", bounds.Height } } } };
                 Check((bool)Call(app, "CurrentCaptureGeometry", ticket), "A frame at the selected window's current physical bounds is accepted");
                 ResultDuringSampleLease(app, source, visible);
+                SerializedReadOnce(app, visible);
                 source.Left -= 130;
                 Check(!(bool)Call(app, "CurrentCaptureGeometry", ticket), "A frame captured before a window move cannot paint stale translations");
                 Check(Field<Rectangle>(app, "observedApplicationBounds") == ApplicationCapture.Bounds(visible),

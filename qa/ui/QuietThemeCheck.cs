@@ -79,6 +79,45 @@ internal static class QuietThemeCheck
         Check(checkbox.Width >= needed && checkbox.GetPreferredSize(Size.Empty).Width >= needed,
             description + " reserves room for the complete label and custom checkbox");
     }
+    static void VisibleBounds(Control control, Form window, string description)
+    {
+        Rectangle bounds = control.RectangleToScreen(control.ClientRectangle);
+        bool fits = control.Visible;
+        for (Control parent = control.Parent; parent != null; parent = parent.Parent)
+        {
+            fits &= parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds);
+            if (parent == window) break;
+        }
+        Check(fits, description + " fits within every visible parent viewport");
+    }
+    static void CompactWindowOptions(Form settings, TabControl tabs, string directory)
+    {
+        CheckBox pin = FindCheck(settings, "Keep the dashboard on top");
+        CheckBox behind = FindCheck(settings, "Read text behind this window");
+        Check(pin != null && behind != null, "Both window preferences are found through nested settings layouts");
+        Size normal = settings.Size;
+        settings.Size = settings.MinimumSize;
+        tabs.SelectedIndex = 0;
+        Application.DoEvents();
+        tabs.SelectedTab.ScrollControlIntoView(behind.Parent);
+        Application.DoEvents();
+        FullCheckbox(pin, "Compact dashboard pin preference");
+        FullCheckbox(behind, "Compact read-behind preference");
+        VisibleBounds(pin, settings, "Compact dashboard pin preference");
+        VisibleBounds(behind, settings, "Compact read-behind preference");
+        Label hint = null;
+        foreach (Control child in behind.Parent.Controls)
+            if (child is Label && child.Text.Contains("screenshots and screen sharing")) hint = (Label)child;
+        Check(hint != null && hint.Visible, "Read-behind explains its screenshot and screen-sharing effect visibly");
+        VisibleBounds(hint, settings, "Compact read-behind explanation");
+        Size hintWords = TextRenderer.MeasureText(hint.Text, hint.Font,
+            new Size(hint.ClientSize.Width, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        Check(hintWords.Height <= hint.ClientSize.Height, "Compact read-behind explanation fits without truncation");
+        Save(settings, Path.Combine(directory, "quiet-compact-window-options.png"));
+        settings.Size = normal;
+        tabs.SelectedTab.AutoScrollPosition = Point.Empty;
+        Application.DoEvents();
+    }
     static void DarkTabs(TabControl tabs)
     {
         using (Bitmap image = Render(tabs))
@@ -145,7 +184,9 @@ internal static class QuietThemeCheck
                 Check(Dark(image.GetPixel(0, image.Height / 2)) && Dark(image.GetPixel(image.Width - 1, image.Height / 2)),
                     "Read-only language-code field has quiet native edges");
             FullCheckbox(FindCheck(settings, "Keep the dashboard on top"), "Dashboard pin preference");
+            FullCheckbox(FindCheck(settings, "Read text behind this window"), "Read-behind preference");
             Save(settings, Path.Combine(directory, "quiet-settings.png"));
+            CompactWindowOptions(settings, tabs, directory);
             MethodInfo key = typeof(TabControl).GetMethod("ProcessCmdKey", Instance);
             for (int index = 1; index <= tabs.TabCount; index++)
             {
